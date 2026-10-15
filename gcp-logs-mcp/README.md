@@ -19,3 +19,9 @@ claude mcp add --transport http gcp-logs https://<ngrok-host>/mcp \
 - Optional `ALLOWED_PROJECTS=proj-a,proj-b` restricts the `project` parameter.
 
 Requires `gcloud auth login` on the host; queries run with your credentials.
+
+## Audit log
+Every `read_gcp_logs` call and every rejected (401) request is appended as a JSON line to
+`logs/audit.log` (override with `AUDIT_LOG_FILE`; file mode 0600). Fields: `ts`, `event`
+(`tool_call` | `auth_failed`), `tool`, `params`, `outcome`, `count`, `command`, `durationMs`,
+and the caller address for auth failures. API keys are never written.

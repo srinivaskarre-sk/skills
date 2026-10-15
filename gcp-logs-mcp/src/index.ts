@@ -3,6 +3,7 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
+import { audit, AUDIT_LOG_FILE } from "./audit.js";
 import { DEFAULT_LIMIT, MAX_LIMIT, SEVERITIES, readLogs } from "./gcloud.js";
 
 // A fresh key on every start, rotated every KEY_TTL_MINUTES; never read from disk or env.
@@ -47,8 +48,10 @@ function buildServer(): McpServer {
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     async (args) => {
+      const started = Date.now();
       try {
         const res = await readLogs(args);
+        audit({ event: "tool_call", tool: "read_gcp_logs", params: args, outcome: "ok", count: res.entries.length, truncated: res.truncated, command: res.command, durationMs: Date.now() - started });
         return {
           content: [
             {
@@ -58,6 +61,7 @@ function buildServer(): McpServer {
           ],
         };
       } catch (e) {
+        audit({ event: "tool_call", tool: "read_gcp_logs", params: args, outcome: "error", error: (e as Error).message, durationMs: Date.now() - started });
         return { isError: true, content: [{ type: "text", text: (e as Error).message }] };
       }
     },
@@ -91,7 +95,10 @@ function reject(res: ServerResponse, status: number, message: string) {
 
 const http = createServer(async (req, res) => {
   if (!req.url?.startsWith("/mcp")) return reject(res, 404, "not found");
-  if (!authorized(req)) return reject(res, 401, "unauthorized");
+  if (!authorized(req)) {
+    audit({ event: "auth_failed", remoteAddr: req.socket.remoteAddress, forwardedFor: req.headers["x-forwarded-for"], method: req.method });
+    return reject(res, 401, "unauthorized");
+  }
   if (req.method !== "POST") return reject(res, 405, "method not allowed");
   try {
     const body = await readBody(req);
@@ -113,6 +120,7 @@ const http = createServer(async (req, res) => {
 http.listen(PORT, "127.0.0.1", () => {
   console.log(`gcp-logs-mcp listening on http://127.0.0.1:${PORT}/mcp (read-only)`);
   printKey();
+  console.log(`Audit log: ${AUDIT_LOG_FILE}`);
   console.log(`Key rotates every ${KEY_TTL_MINUTES} min; the old key is revoked immediately.`);
   console.log(`\nngrok http ${PORT}\n`);
   console.log(`claude mcp add --transport http gcp-logs https://<ngrok-host>/mcp --header "Authorization: Bearer <key>"`);

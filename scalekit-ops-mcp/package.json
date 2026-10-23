@@ -1,6 +1,6 @@
 {
-  "name": "gcp-logs-mcp",
-  "version": "0.1.0",
+  "name": "scalekit-ops-mcp",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -10,10 +10,12 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.1",
-    "zod": "^4.6.7"
+    "zod": "^4.6.7",
+    "pg": "^8.13.0"
   },
   "devDependencies": {
     "@types/node": "^26.6.5",
-    "typescript": "^7.0.2"
+    "typescript": "^7.0.2",
+    "@types/pg": "^8.11.10"
   }
 }

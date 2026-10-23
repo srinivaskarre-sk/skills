@@ -1,0 +1,15 @@
+{
+  "tables": {
+    "environments": {
+      "columns": ["id", "env_type", "domain", "created_at", "updated_at"]
+    },
+    "organizations": {
+      "scopeColumn": "environment_id",
+      "columns": ["id", "environment_id", "display_name", "external_id", "created_at", "updated_at"]
+    },
+    "connections": {
+      "scopeColumn": "environment_id",
+      "columns": ["id", "environment_id", "organization_id", "connection_type", "provider", "status", "created_at", "updated_at"]
+    }
+  }
+}

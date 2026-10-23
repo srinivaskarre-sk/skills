@@ -26,7 +26,11 @@ export function connectionString(cluster: Cluster, env: NodeJS.ProcessEnv = proc
   const password = need("DB_PASSWORD");
   const host = need("DB_HOST");
   const name = env[`${p}DB_NAME`] ?? "scalekit";
-  const params = env[`${p}DB_PARAMS`] ?? "sslmode=require";
+  let params = env[`${p}DB_PARAMS`] ?? "sslmode=require";
+  // lib/pq (the Go CLI) treats sslmode=require as "encrypt, don't verify"; node-pg treats it as
+  // verify-full, which fails through a localhost port-forward (cert is for *.cockroachlabs.cloud).
+  // uselibpqcompat restores the libpq meaning so the same DB_PARAMS work in both.
+  if (/(^|&)sslmode=require(&|$)/.test(params) && !/(^|&)uselibpqcompat=/.test(params)) params += "&uselibpqcompat=true";
   return `postgres://${encodeURIComponent(user)}:${encodeURIComponent(password)}@${host}/${name}?${params}`;
 }
 

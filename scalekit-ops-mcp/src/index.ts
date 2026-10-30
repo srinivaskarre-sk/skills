@@ -8,7 +8,9 @@ import { z } from "zod";
 import { audit, AUDIT_LOG_FILE } from "./audit.js";
 import { CLUSTER_NAMES, closePools, configuredClusters, execute } from "./db.js";
 import { DEFAULT_LIMIT as LOG_DEFAULT_LIMIT, MAX_LIMIT as LOG_MAX_LIMIT, SEVERITIES, readLogs } from "./gcloud.js";
+import { describeSeries, listAlertPolicies, listMetricNames, MAX_POINTS_PER_SERIES, MAX_SERIES, queryPromql } from "./metrics.js";
 import { buildSelect, DEFAULT_LIMIT, MAX_LIMIT, OPS, validateSchema, type Schema } from "./query.js";
+import { DEFAULT_LIMIT as WH_DEFAULT_LIMIT, MAX_LIMIT as WH_MAX_LIMIT, openWebhookStore } from "./webhooks.js";
 
 try {
   process.loadEnvFile(".env");
@@ -23,6 +25,13 @@ let apiKey = randomBytes(32).toString("hex");
 const schema: Schema = JSON.parse(readFileSync(resolve(process.env.TABLES_FILE ?? "tables.json"), "utf8")).tables;
 validateSchema(schema);
 const clusters = configuredClusters();
+
+// Webhook ingestion: external servers POST to /webhooks/<source> with a static token
+// (separate from the rotating MCP key, which senders could never keep up with).
+const WEBHOOK_TOKEN = (process.env.WEBHOOK_TOKEN ?? "").trim();
+const webhooksEnabled = WEBHOOK_TOKEN.length >= 16;
+if (WEBHOOK_TOKEN && !webhooksEnabled) console.error("WEBHOOK_TOKEN must be at least 16 characters; webhook ingestion disabled.");
+const webhookStore = openWebhookStore();
 
 function rotateKey() {
   apiKey = randomBytes(32).toString("hex");
@@ -89,7 +98,141 @@ function buildServer(): McpServer {
     },
   );
 
-  // SQL tools only exist when at least one cluster has credentials in .env; logs work regardless.
+  // Metrics tools: read-only GETs against Cloud Monitoring with the operator's gcloud credentials.
+  const metricsTool = <A extends object>(tool: string, fn: (args: A) => Promise<unknown>) => async (args: A) => {
+    const started = Date.now();
+    try {
+      const res = await fn(args);
+      audit({ event: "tool_call", tool, params: args, outcome: "ok", durationMs: Date.now() - started });
+      return { content: [{ type: "text" as const, text: JSON.stringify(res) }] };
+    } catch (e) {
+      audit({ event: "tool_call", tool, params: args, outcome: "error", error: (e as Error).message, durationMs: Date.now() - started });
+      return { isError: true, content: [{ type: "text" as const, text: (e as Error).message }] };
+    }
+  };
+  const readOnly = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
+
+  server.registerTool(
+    "query_metrics",
+    {
+      title: "Query metrics (PromQL)",
+      description:
+        "Read-only PromQL query against Google Managed Prometheus, which also serves Cloud Monitoring metrics " +
+        "(e.g. `loadbalancing_googleapis_com:https_request_count`, `redis_googleapis_com:stats_memory_usage_ratio`, " +
+        "`pubsub_googleapis_com:subscription_num_undelivered_messages`) alongside scraped ones (`crdb_cloud_*`, `go_sql_*`, `kube_*`). " +
+        `Range query over the last 1h by default; step is raised automatically to keep <= ${MAX_POINTS_PER_SERIES} points per series. ` +
+        `Returns at most ${MAX_SERIES} series with min/max/last per series.`,
+      inputSchema: {
+        project: z.string().describe("GCP project id, e.g. sk-production-3bc1"),
+        query: z.string().describe("PromQL expression"),
+        instant: z.boolean().optional().describe("Evaluate once (at `time`, default now) instead of over a range"),
+        time: z.string().optional().describe("ISO-8601 evaluation time for instant queries"),
+        start: z.string().optional().describe("ISO-8601 range start (or use lookback)"),
+        end: z.string().optional().describe("ISO-8601 range end (default now)"),
+        lookback: z.string().optional().describe("Range length ending at `end`, e.g. 30m, 6h, 2d (default 1h, max 14d)"),
+        step: z.string().optional().describe("Resolution, e.g. 60s, 5m (default ~window/240, min 60s)"),
+      },
+      annotations: readOnly,
+    },
+    metricsTool("query_metrics", queryPromql),
+  );
+
+  server.registerTool(
+    "list_metrics",
+    {
+      title: "List metric names",
+      description: "Metric names known to Managed Prometheus in a project, filtered by a case-insensitive regex (e.g. `^crdb_cloud_sql`, `go_sql|db_`).",
+      inputSchema: {
+        project: z.string().describe("GCP project id"),
+        nameRegex: z.string().describe("Regex matched against metric names"),
+        limit: z.number().int().min(1).max(1000).optional().describe("Max names (default 200)"),
+      },
+      annotations: readOnly,
+    },
+    metricsTool("list_metrics", (a: { project: string; nameRegex: string; limit?: number }) => listMetricNames(a.project, a.nameRegex, a.limit)),
+  );
+
+  server.registerTool(
+    "describe_metric_series",
+    {
+      title: "Describe metric series and labels",
+      description:
+        "Series matching a selector (e.g. `go_sql_connections_open{cluster=\"sk-cluster-e3f9\"}`) over a recent window: label names, " +
+        "their values (summarised when high-cardinality) and sample label sets. Use before query_metrics to learn which labels exist.",
+      inputSchema: {
+        project: z.string().describe("GCP project id"),
+        selector: z.string().describe("Prometheus series selector"),
+        lookback: z.string().optional().describe("Window to look for series in, e.g. 15m (default), 6h"),
+      },
+      annotations: readOnly,
+    },
+    metricsTool("describe_metric_series", (a: { project: string; selector: string; lookback?: string }) => describeSeries(a.project, a.selector, a.lookback)),
+  );
+
+  server.registerTool(
+    "list_alert_policies",
+    {
+      title: "List alert policies",
+      description:
+        "Cloud Monitoring alert policies with each condition's query/filter, duration and threshold. Filter by a regex matched against " +
+        "the policy name or condition query (e.g. `cockroach`, `crdb_cloud_sql_conns`) to find the exact expression behind an alert, then run it with query_metrics.",
+      inputSchema: {
+        project: z.string().describe("GCP project id"),
+        nameRegex: z.string().optional().describe("Regex matched against policy names and condition queries"),
+        includeDisabled: z.boolean().optional().describe("Include disabled policies (default false)"),
+      },
+      annotations: readOnly,
+    },
+    metricsTool("list_alert_policies", (a: { project: string; nameRegex?: string; includeDisabled?: boolean }) => listAlertPolicies(a.project, a.nameRegex, a.includeDisabled)),
+  );
+
+  server.registerTool(
+    "read_webhooks",
+    {
+      title: "Read received webhooks",
+      description:
+        "Webhook deliveries that external servers POSTed to this server's /webhooks/<source> endpoint, stored in SQLite. " +
+        "Newest first by default. Poll for new deliveries by passing the previous result's lastId as sinceId.",
+      inputSchema: {
+        source: z.string().optional().describe("Exact source name (the path segment the sender posted to); see list_webhook_sources"),
+        event: z.string().optional().describe("Exact event name (derived from sender headers like x-github-event, or body fields like type/event_type)"),
+        sinceId: z.number().int().min(0).optional().describe("Only deliveries with id > sinceId; use lastId from the previous call to poll"),
+        since: z.string().optional().describe("ISO-8601 lower bound on receivedAt"),
+        until: z.string().optional().describe("ISO-8601 upper bound on receivedAt"),
+        search: z.string().optional().describe("Substring match on the raw body (case-insensitive for ASCII)"),
+        order: z.enum(["asc", "desc"]).optional().describe("desc = newest first (default)"),
+        limit: z.number().int().min(1).max(WH_MAX_LIMIT).optional().describe(`Max deliveries (default ${WH_DEFAULT_LIMIT})`),
+        offset: z.number().int().min(0).optional(),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async (args) => {
+      const started = Date.now();
+      try {
+        const res = webhookStore.query(args);
+        audit({ event: "tool_call", tool: "read_webhooks", params: args, outcome: "ok", count: res.count, truncated: res.truncated, durationMs: Date.now() - started });
+        return { content: [{ type: "text", text: JSON.stringify(res) }] };
+      } catch (e) {
+        audit({ event: "tool_call", tool: "read_webhooks", params: args, outcome: "error", error: (e as Error).message, durationMs: Date.now() - started });
+        return { isError: true, content: [{ type: "text", text: (e as Error).message }] };
+      }
+    },
+  );
+
+  server.registerTool(
+    "list_webhook_sources",
+    {
+      title: "List webhook sources",
+      description: "Sources that have delivered webhooks, with total count, last delivery time and per-event counts. Use before read_webhooks.",
+      inputSchema: {},
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async () => ({
+      content: [{ type: "text", text: JSON.stringify({ ingestEnabled: webhooksEnabled, sources: webhookStore.sources() }) }],
+    }),
+  );
+
+  // SQL tools only exist when at least one cluster has credentials in .env; logs and metrics work regardless.
   if (clusters.length === 0) return server;
 
   server.registerTool(
@@ -160,7 +303,7 @@ function authorized(req: IncomingMessage): boolean {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-async function readBody(req: IncomingMessage): Promise<unknown> {
+async function readRawBody(req: IncomingMessage): Promise<string> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const c of req) {
@@ -168,8 +311,45 @@ async function readBody(req: IncomingMessage): Promise<unknown> {
     if (size > 1_000_000) throw new Error("body too large");
     chunks.push(c);
   }
-  const raw = Buffer.concat(chunks).toString();
+  return Buffer.concat(chunks).toString();
+}
+
+async function readBody(req: IncomingMessage): Promise<unknown> {
+  const raw = await readRawBody(req);
   return raw ? JSON.parse(raw) : undefined;
+}
+
+function tokenMatches(presented: string): boolean {
+  const a = Buffer.from(presented);
+  const b = Buffer.from(WEBHOOK_TOKEN);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+async function handleWebhook(req: IncomingMessage, res: ServerResponse) {
+  if (!webhooksEnabled) return reject(res, 404, "not found");
+  if (req.method !== "POST") return reject(res, 405, "method not allowed");
+  const url = new URL(req.url ?? "", "http://localhost");
+  const source = url.pathname.slice("/webhooks/".length);
+  if (!/^[a-z0-9][a-z0-9_.-]{0,63}$/i.test(source)) return reject(res, 400, "invalid source name");
+  const presented =
+    /^Bearer (.+)$/.exec(req.headers.authorization ?? "")?.[1] ??
+    (req.headers["x-webhook-token"] as string | undefined) ??
+    url.searchParams.get("token") ??
+    "";
+  const forwardedFor = req.headers["x-forwarded-for"];
+  if (!tokenMatches(presented)) {
+    audit({ event: "webhook_auth_failed", source, remoteAddr: req.socket.remoteAddress, forwardedFor });
+    return reject(res, 401, "unauthorized");
+  }
+  try {
+    const body = await readRawBody(req);
+    const remoteAddr = (Array.isArray(forwardedFor) ? forwardedFor[0] : forwardedFor)?.split(",")[0]?.trim() || req.socket.remoteAddress || undefined;
+    const { id, receivedAt, event } = webhookStore.insert({ source, headers: req.headers, body, remoteAddr });
+    audit({ event: "webhook_received", source, id, webhookEvent: event, bytes: body.length, remoteAddr });
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ id, receivedAt }));
+  } catch (e) {
+    reject(res, 400, (e as Error).message);
+  }
 }
 
 function reject(res: ServerResponse, status: number, message: string) {
@@ -177,6 +357,7 @@ function reject(res: ServerResponse, status: number, message: string) {
 }
 
 const http = createServer(async (req, res) => {
+  if (req.url?.startsWith("/webhooks/")) return handleWebhook(req, res);
   if (!req.url?.startsWith("/mcp")) return reject(res, 404, "not found");
   if (!authorized(req)) {
     audit({ event: "auth_failed", remoteAddr: req.socket.remoteAddress, forwardedFor: req.headers["x-forwarded-for"], method: req.method });
@@ -200,10 +381,17 @@ const http = createServer(async (req, res) => {
 
 http.listen(PORT, "127.0.0.1", () => {
   console.log(`scalekit-ops-mcp listening on http://127.0.0.1:${PORT}/mcp (read-only; logs + SQL SELECT over ${Object.keys(schema).length} tables, clusters: ${clusters.join(", ") || "none configured - SQL tools disabled"})`);
+  console.log(webhooksEnabled ? `Webhook ingestion: POST /webhooks/<source> (token from WEBHOOK_TOKEN)` : `Webhook ingestion disabled (set WEBHOOK_TOKEN, >= 16 chars); stored webhooks still readable via read_webhooks`);
   printKey();
   console.log(`Audit log: ${AUDIT_LOG_FILE}`);
   console.log(`claude mcp add --transport http scalekit-ops http://127.0.0.1:${PORT}/mcp --header "Authorization: Bearer <key>"`);
 });
 setInterval(rotateKey, KEY_TTL_MINUTES * 60_000);
 
-for (const sig of ["SIGINT", "SIGTERM"] as const) process.on(sig, () => void closePools().finally(() => process.exit(0)));
+for (const sig of ["SIGINT", "SIGTERM"] as const)
+  process.on(sig, () =>
+    void closePools().finally(() => {
+      webhookStore.close();
+      process.exit(0);
+    }),
+  );

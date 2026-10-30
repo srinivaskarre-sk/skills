@@ -1,10 +1,14 @@
 # scalekit-ops-mcp
 
-One read-only MCP server with three tools:
+One read-only MCP server with seven tools:
 
 | Tool | What it does |
 |---|---|
 | `read_gcp_logs` | `gcloud logging read` (uses your `gcloud auth login`) |
+| `query_metrics` | PromQL range/instant query on Managed Prometheus — covers GCP metrics (LB, Redis, Pub/Sub) and scraped ones (`crdb_cloud_*`, `go_sql_*`, `kube_*`) |
+| `list_metrics` | metric names matching a regex |
+| `describe_metric_series` | labels, label values and sample series for a selector |
+| `list_alert_policies` | alert policies with each condition's query, duration and threshold |
 | `list_tables` | configured DB clusters + allowlisted tables/columns |
 | `query_table` | structured, parameterized `SELECT` on `staging`, `prod-us` or `prod-eu` |
 
@@ -26,6 +30,14 @@ If no cluster has credentials, the SQL tools are simply not registered and logs 
 - Only `gcloud logging read` is executed (execFile, no shell; filter after `--`).
 - Limit capped at 500 entries, 200KB output, 30s timeout, default window 1h.
 - Optional `ALLOWED_PROJECTS=proj-a,proj-b` restricts `project`.
+
+## Metrics tools
+- Only `GET`s to `monitoring.googleapis.com` (Prometheus `query`, `query_range`, `series`, `label/__name__/values`; v3 `alertPolicies`). No write endpoint is reachable.
+- Auth is a `gcloud auth print-access-token` of your login, cached 5 min, sent only in the `Authorization` header; never logged or returned.
+- Range window max 14d (default 1h); step raised automatically to keep <= 1500 points/series; <= 100 series and 200KB per result.
+- Same `ALLOWED_PROJECTS` / project-id validation as the logs tool. Works without DB credentials.
+
+Example — the "CockroachDB SQL connections > 100" alert: `list_alert_policies {nameRegex: "crdb_cloud_sql_conns"}` gives the expression, `query_metrics` runs it over the alert window, and `query_metrics` on `sum(go_sql_connections_open{cluster="sk-cluster-e3f9"})` shows how much of it is the app's own pool.
 
 ## SQL tools
 Clients send table, columns, filters, order and limit; the server builds the SQL. Raw SQL is never accepted.

@@ -249,3 +249,88 @@ export async function listAlertPolicies(project: string, nameRegex?: string, inc
   }
   return { count: policies.length, policies };
 }
+
+export const MAX_ALERTS = 200;
+export const DEFAULT_ALERTS_LOOKBACK = "24h";
+
+export interface AlertsQuery {
+  project: string;
+  state?: "OPEN" | "CLOSED";
+  since?: string;
+  lookback?: string;
+  nameRegex?: string;
+  limit?: number;
+}
+
+/** Monitoring `alerts.list` filter built only from validated values (an enum and a timestamp). */
+export function buildAlertsFilter(p: AlertsQuery, now = Date.now()): string {
+  if (p.since && p.lookback) throw new Error("pass either since or lookback, not both");
+  const openTime = p.since
+    ? new Date(isoSeconds("since", p.since) * 1000)
+    : new Date(now - parseDuration("lookback", p.lookback ?? DEFAULT_ALERTS_LOOKBACK) * 1000);
+  const parts = [`open_time>="${openTime.toISOString().replace(/\.\d{3}Z$/, "Z")}"`];
+  if (p.state) {
+    if (p.state !== "OPEN" && p.state !== "CLOSED") throw new Error("state must be OPEN or CLOSED");
+    parts.push(`state="${p.state}"`);
+  }
+  return parts.join(" AND ");
+}
+
+/** Reduce an alerts.list item to what triage needs. */
+export function shapeAlert(a: any) {
+  return {
+    id: String(a.name ?? "").split("/").pop(),
+    state: a.state,
+    openTime: a.openTime,
+    closeTime: a.closeTime,
+    policy: a.policy?.displayName,
+    policyId: String(a.policy?.name ?? "").split("/").pop(),
+    severity: a.policy?.severity,
+    resourceType: a.resource?.type,
+    resourceLabels: a.resource?.labels,
+    metric: a.metric?.type,
+  };
+}
+
+/** Fired alerts (incidents) in a window, with a per-policy rollup so a flapping alert is one line, not hundreds. */
+export async function listAlerts(p: AlertsQuery) {
+  validateProject(p.project);
+  const re = p.nameRegex ? compileNameRegex(p.nameRegex) : undefined;
+  const limit = Math.min(Math.max(Math.trunc(p.limit ?? 50), 1), MAX_ALERTS);
+  const filter = buildAlertsFilter(p);
+  const alerts: ReturnType<typeof shapeAlert>[] = [];
+  let pageToken: string | undefined;
+  let capped = false;
+  for (let page = 0; page < 10; page++) {
+    const body = await getJson(`/v3/projects/${p.project}/alerts`, {
+      filter,
+      pageSize: "1000",
+      orderBy: "open_time desc",
+      ...(pageToken ? { pageToken } : {}),
+    });
+    for (const a of body.alerts ?? []) {
+      const s = shapeAlert(a);
+      if (!re || re.test(s.policy ?? "")) alerts.push(s);
+    }
+    pageToken = body.nextPageToken;
+    if (!pageToken) break;
+    if (page === 9) capped = true;
+  }
+  const rollup = new Map<string, { policy: string; count: number; open: number; firstOpen: string; lastOpen: string }>();
+  for (const a of alerts) {
+    const key = a.policy ?? "unknown";
+    const r = rollup.get(key) ?? { policy: key, count: 0, open: 0, firstOpen: a.openTime, lastOpen: a.openTime };
+    r.count++;
+    if (a.state === "OPEN") r.open++;
+    if (a.openTime < r.firstOpen) r.firstOpen = a.openTime;
+    if (a.openTime > r.lastOpen) r.lastOpen = a.openTime;
+    rollup.set(key, r);
+  }
+  return {
+    filter,
+    total: alerts.length,
+    truncated: alerts.length > limit || capped,
+    byPolicy: [...rollup.values()].sort((x, y) => y.count - x.count),
+    alerts: alerts.slice(0, limit),
+  };
+}

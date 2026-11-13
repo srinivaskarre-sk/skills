@@ -1,15 +1,39 @@
 {
   "tables": {
     "environments": {
-      "columns": ["id", "env_type", "domain", "created_at", "updated_at"]
+      "columns": ["id", "workspace_id", "name", "domain", "cname", "cname_status", "region", "env_type", "updated_at"]
     },
     "organizations": {
       "scopeColumn": "environment_id",
-      "columns": ["id", "environment_id", "display_name", "external_id", "created_at", "updated_at"]
+      "columns": ["id", "environment_id", "name", "slug", "external_id", "region", "deleted_at", "updated_at"]
     },
     "connections": {
       "scopeColumn": "environment_id",
-      "columns": ["id", "environment_id", "organization_id", "connection_type", "provider", "status", "created_at", "updated_at"]
+      "columns": ["id", "environment_id", "organization_id", "connection_type", "provider", "status", "enabled", "deleted", "updated_at"]
+    },
+    "users": {
+      "scopeColumn": "environment_id",
+      "columns": ["id", "environment_id", "email", "external_id", "updated_at"]
+    },
+    "user_profiles": {
+      "scopeColumn": "environment_id",
+      "columns": ["id", "environment_id", "email_verified", "phone_number_verified", "locale", "groups", "updated_at"]
+    },
+    "memberships": {
+      "scopeColumn": "environment_id",
+      "columns": ["id", "environment_id", "organization_id", "user_id", "user_profile_id", "external_id", "status", "provisioning_method", "role_ids", "updated_at"]
+    },
+    "invites": {
+      "scopeColumn": "environment_id",
+      "columns": ["id", "environment_id", "organization_id", "membership_id", "user_id", "invited_by", "email", "link_id", "status", "expiry", "accepted_at", "resent_at", "resent_count", "deleted_at", "updated_at"]
+    },
+    "links": {
+      "scopeColumn": "environment_id",
+      "columns": ["id", "environment_id", "entity", "frequency", "status", "scope", "redirect_uri", "created_for", "expiry", "updated_at"]
+    },
+    "environment_settings": {
+      "scopeColumn": "environment_id",
+      "columns": ["id", "environment_id", "setting_type", "updated_at"]
     }
   }
 }

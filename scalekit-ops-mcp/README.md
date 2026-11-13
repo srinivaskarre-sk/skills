@@ -1,6 +1,6 @@
 # scalekit-ops-mcp
 
-One read-only MCP server with seven tools:
+One read-only MCP server with nine tools:
 
 | Tool | What it does |
 |---|---|
@@ -9,21 +9,29 @@ One read-only MCP server with seven tools:
 | `list_metrics` | metric names matching a regex |
 | `describe_metric_series` | labels, label values and sample series for a selector |
 | `list_alert_policies` | alert policies with each condition's query, duration and threshold |
+| `list_alerts` | alerts that actually fired (open/closed) in a window, with a per-policy rollup; GET `alerts.list` only |
+| `fetch_emails` | read-only mail search (Gmail syntax, label/page filters, `format=full` for bodies) via a Scalekit AgentKit connected account |
+| `get_email` | one message with headers, decoded readable body (HTML stripped to text if needed) and attachment names |
+| `get_email_thread` | a whole conversation, each message with headers and body |
+| `list_mail_labels` | mailbox labels (IDs for `fetch_emails` `labelIds`) |
 | `list_tables` | configured DB clusters + allowlisted tables/columns |
 | `query_table` | structured, parameterized `SELECT` on `staging`, `prod-us` or `prod-eu` |
+| `read_webhooks` | webhook deliveries received on `/webhooks/<source>`, with filters |
+| `list_webhook_sources` | sources seen so far with per-event counts |
 
 ## Run
 ```
 cp .env.example .env     # per-cluster DB creds; optional, logs work without it
 npm install
-npm start                # prints a NEW api key every start (rotates every 10 min)
+npm start                # prints a NEW api key every start (rotates every KEY_TTL_MINUTES, default = MAX_RUNTIME_MINUTES)
 ngrok http 8765          # only if a remote client needs it
 claude mcp add --transport http scalekit-ops http://127.0.0.1:8765/mcp --header "Authorization: Bearer <key>"
 ```
 If no cluster has credentials, the SQL tools are simply not registered and logs still work.
 
 ## Shared safeguards
-- API key random per start, rotates every `KEY_TTL_MINUTES` (10), old key revoked immediately, never persisted.
+- API key random per start, rotates every `KEY_TTL_MINUTES`, which defaults to `MAX_RUNTIME_MINUTES` (30), so it matches the auto-shutdown and acts as a backup if shutdown doesn't fire (old key revoked immediately). Never persisted.
+- The whole service exits automatically after `MAX_RUNTIME_MINUTES` (30) — closes DB pools and the webhook store, exit code 0 — so it is never left exposed unattended; restart it when needed.
 - Binds 127.0.0.1 only. Every tool call and every 401 is appended to `logs/audit.log` (0600; `AUDIT_LOG_FILE`). Keys/passwords never logged.
 
 ## Logs tool
@@ -47,3 +55,12 @@ Clients send table, columns, filters, order and limit; the server builds the SQL
 4. Limit max 500 (fetches limit+1 to flag truncation), offset max 100k, depth 4, 20 conditions, 100 `in` values.
 5. Each query runs in `BEGIN READ ONLY` + `SET LOCAL statement_timeout`, always rolled back. Use read-only DB roles.
 6. Clusters: `STAGING_*`, `PROD_US_*`, `PROD_EU_*` env vars (see `.env.example`; mirrors `scalekit/clis/env-keys-migration`). Connection failures are returned to the client as `[cluster] database error <code>: ...` with the password redacted.
+
+## Webhooks
+The MCP client (Claude) only has outbound connectivity, so external servers can't push to it directly. Instead they POST to this server (expose it with `ngrok http 8765`), deliveries land in SQLite, and Claude pulls them through `read_webhooks`.
+
+- Enable by setting `WEBHOOK_TOKEN` (>= 16 chars, e.g. `openssl rand -hex 32`) in `.env`; unset = endpoint returns 404. This token is static and separate from the MCP key, since webhook senders can't re-read it if rotation is enabled.
+- Senders POST to `/webhooks/<source>` (source = `[a-z0-9][a-z0-9_.-]{0,63}`, e.g. `github`, `stripe`) with the token as `Authorization: Bearer`, `X-Webhook-Token`, or `?token=` for senders that can't set headers. Bad token = 401 (audited), body cap 1MB.
+- Stored per delivery: id, receivedAt, source, derived event (`x-github-event`-style headers, else body `event`/`event_type`/`type`/`action`), content type, remote address, headers (minus `authorization`/`cookie`/token headers — never persisted) and the raw body.
+- `read_webhooks` filters: `source`, `event`, `sinceId` (cursor — pass the previous result's `lastId` to poll for new deliveries), `since`/`until` (ISO-8601), `search` (substring on body, wildcards escaped), `order`, `limit` (default 50, max 500), `offset`. Results capped at 200KB with a `truncated` flag.
+- Storage: `WEBHOOKS_DB_FILE` (default `logs/webhooks.db`, gitignored); oldest rows pruned beyond `WEBHOOK_MAX_ROWS` (default 10000). Reading works even when ingestion is disabled.

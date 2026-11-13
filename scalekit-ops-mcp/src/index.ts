@@ -8,7 +8,8 @@ import { z } from "zod";
 import { audit, AUDIT_LOG_FILE } from "./audit.js";
 import { CLUSTER_NAMES, closePools, configuredClusters, execute } from "./db.js";
 import { DEFAULT_LIMIT as LOG_DEFAULT_LIMIT, MAX_LIMIT as LOG_MAX_LIMIT, SEVERITIES, readLogs } from "./gcloud.js";
-import { describeSeries, listAlertPolicies, listMetricNames, MAX_POINTS_PER_SERIES, MAX_SERIES, queryPromql } from "./metrics.js";
+import { DEFAULT_RESULTS as MAIL_DEFAULT_RESULTS, FORMATS as MAIL_FORMATS, MAX_RESULTS as MAIL_MAX_RESULTS, configuredMailProviders, fetchMail, getMail, getMailThread, listMailLabels } from "./mail.js";
+import { describeSeries, listAlertPolicies, listAlerts, listMetricNames, MAX_ALERTS, MAX_POINTS_PER_SERIES, MAX_SERIES, queryPromql } from "./metrics.js";
 import { buildSelect, DEFAULT_LIMIT, MAX_LIMIT, OPS, validateSchema, type Schema } from "./query.js";
 import { DEFAULT_LIMIT as WH_DEFAULT_LIMIT, MAX_LIMIT as WH_MAX_LIMIT, openWebhookStore } from "./webhooks.js";
 
@@ -19,7 +20,9 @@ try {
 }
 
 const PORT = Number(process.env.PORT ?? 8765);
-const KEY_TTL_MINUTES = Number(process.env.KEY_TTL_MINUTES ?? 10);
+const MAX_RUNTIME_MINUTES = Number(process.env.MAX_RUNTIME_MINUTES ?? 30);
+// Defaults to the auto-shutdown window, so rotation is only a backstop if the shutdown timer fails.
+const KEY_TTL_MINUTES = Number(process.env.KEY_TTL_MINUTES ?? MAX_RUNTIME_MINUTES);
 let apiKey = randomBytes(32).toString("hex");
 
 const schema: Schema = JSON.parse(readFileSync(resolve(process.env.TABLES_FILE ?? "tables.json"), "utf8")).tables;
@@ -187,6 +190,27 @@ function buildServer(): McpServer {
   );
 
   server.registerTool(
+    "list_alerts",
+    {
+      title: "List fired alerts",
+      description:
+        "Alerts (incidents) that actually fired in Cloud Monitoring, newest first, with a per-policy rollup (count, open now, first/last open). " +
+        "Defaults to the last 24h. This is what notification channels (e.g. Slack) were told about; use list_alert_policies for the rules themselves " +
+        "and query_metrics to check whether a value is abnormal.",
+      inputSchema: {
+        project: z.string().describe("GCP project id"),
+        state: z.enum(["OPEN", "CLOSED"]).optional().describe("Only open (still firing) or closed alerts"),
+        lookback: z.string().optional().describe("How far back to look for alerts opened, e.g. 6h, 2d (default 24h)"),
+        since: z.string().optional().describe("ISO-8601 lower bound on open time (instead of lookback)"),
+        nameRegex: z.string().optional().describe("Regex matched against the alert policy name, e.g. `cockroach|5xx`"),
+        limit: z.number().int().min(1).max(MAX_ALERTS).optional().describe(`Max alerts listed (default 50, max ${MAX_ALERTS}); byPolicy always covers all matches`),
+      },
+      annotations: readOnly,
+    },
+    metricsTool("list_alerts", listAlerts),
+  );
+
+  server.registerTool(
     "read_webhooks",
     {
       title: "Read received webhooks",
@@ -231,6 +255,72 @@ function buildServer(): McpServer {
       content: [{ type: "text", text: JSON.stringify({ ingestEnabled: webhooksEnabled, sources: webhookStore.sources() }) }],
     }),
   );
+
+  // Mail tools only exist when Scalekit credentials and a connected account are in .env.
+  const mailProviders = configuredMailProviders();
+  if (mailProviders.length > 0) {
+    const provider = z.enum(mailProviders as [string, ...string[]]).describe("Which configured provider to read");
+    const format = z.enum(MAIL_FORMATS).optional();
+    const sensitive = "Mail content is sensitive: summarise it, don't paste bodies into reports.";
+
+    server.registerTool(
+      "fetch_emails",
+      {
+        title: "Search emails (read-only)",
+        description:
+          "Search mail through a Scalekit AgentKit connected account (read-only: only the provider's fetch tool is ever called). " +
+          "For Gmail, `query` uses Gmail search syntax, e.g. `is:unread`, `from:alerts@example.com newer_than:2d`. " +
+          "Default format is metadata (headers/snippet); pass format=full to get readable bodies (each truncated to 5k chars; use get_email for one full body). " +
+          `Providers configured here: ${mailProviders.join(", ")}. ${sensitive}`,
+        inputSchema: {
+          provider,
+          query: z.string().optional().describe("Provider search query (Gmail search syntax)"),
+          maxResults: z.number().int().min(1).max(MAIL_MAX_RESULTS).optional().describe(`Default ${MAIL_DEFAULT_RESULTS}, max ${MAIL_MAX_RESULTS}`),
+          format: format.describe("metadata (default), minimal or full"),
+          labelIds: z.array(z.string()).optional().describe("Label IDs to filter by, e.g. INBOX, UNREAD (see list_mail_labels)"),
+          pageToken: z.string().optional().describe("nextPageToken from the previous result"),
+          includeSpamTrash: z.boolean().optional(),
+        },
+        annotations: readOnly,
+      },
+      metricsTool("fetch_emails", fetchMail as never),
+    );
+
+    server.registerTool(
+      "get_email",
+      {
+        title: "Get one email with its body (read-only)",
+        description:
+          "One message by ID (from fetch_emails), returned with headers (from/to/cc/subject/date), the readable body " +
+          "(text/plain, or HTML with tags stripped; up to 100k chars), a `links` list of every http(s) URL in the mail (button and text links, e.g. magic links and invite-accept URLs), labels and attachment names (attachment contents are not fetched). " + sensitive,
+        inputSchema: { provider, messageId: z.string().describe("Message ID"), format: format.describe("full (default), metadata or minimal") },
+        annotations: readOnly,
+      },
+      metricsTool("get_email", getMail as never),
+    );
+
+    server.registerTool(
+      "get_email_thread",
+      {
+        title: "Get an email thread (read-only)",
+        description: "A whole conversation by thread ID, with each message's headers and readable body. " + sensitive,
+        inputSchema: { provider, threadId: z.string().describe("Thread ID"), format: format.describe("full (default), metadata or minimal") },
+        annotations: readOnly,
+      },
+      metricsTool("get_email_thread", getMailThread as never),
+    );
+
+    server.registerTool(
+      "list_mail_labels",
+      {
+        title: "List mail labels (read-only)",
+        description: "System and user labels (IDs for fetch_emails labelIds).",
+        inputSchema: { provider },
+        annotations: readOnly,
+      },
+      metricsTool("list_mail_labels", listMailLabels as never),
+    );
+  }
 
   // SQL tools only exist when at least one cluster has credentials in .env; logs and metrics work regardless.
   if (clusters.length === 0) return server;
@@ -379,19 +469,24 @@ const http = createServer(async (req, res) => {
   }
 });
 
+function shutdown(reason: string) {
+  console.log(`[${new Date().toISOString()}] shutting down: ${reason}`);
+  audit({ event: "shutdown", reason });
+  void closePools().finally(() => {
+    webhookStore.close();
+    process.exit(0);
+  });
+}
+
 http.listen(PORT, "127.0.0.1", () => {
   console.log(`scalekit-ops-mcp listening on http://127.0.0.1:${PORT}/mcp (read-only; logs + SQL SELECT over ${Object.keys(schema).length} tables, clusters: ${clusters.join(", ") || "none configured - SQL tools disabled"})`);
   console.log(webhooksEnabled ? `Webhook ingestion: POST /webhooks/<source> (token from WEBHOOK_TOKEN)` : `Webhook ingestion disabled (set WEBHOOK_TOKEN, >= 16 chars); stored webhooks still readable via read_webhooks`);
   printKey();
   console.log(`Audit log: ${AUDIT_LOG_FILE}`);
   console.log(`claude mcp add --transport http scalekit-ops http://127.0.0.1:${PORT}/mcp --header "Authorization: Bearer <key>"`);
+  console.log(`Auto-shutdown at ${new Date(Date.now() + MAX_RUNTIME_MINUTES * 60_000).toISOString()} (MAX_RUNTIME_MINUTES=${MAX_RUNTIME_MINUTES})`);
 });
 setInterval(rotateKey, KEY_TTL_MINUTES * 60_000);
+setTimeout(() => shutdown(`max runtime of ${MAX_RUNTIME_MINUTES} minutes reached`), MAX_RUNTIME_MINUTES * 60_000);
 
-for (const sig of ["SIGINT", "SIGTERM"] as const)
-  process.on(sig, () =>
-    void closePools().finally(() => {
-      webhookStore.close();
-      process.exit(0);
-    }),
-  );
+for (const sig of ["SIGINT", "SIGTERM"] as const) process.on(sig, () => shutdown(sig));

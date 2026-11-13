@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildPromRequest, compileNameRegex, parseDuration, shapePolicy, shapePromResult, MAX_POINTS_PER_SERIES } from "./metrics.js";
+import { buildPromRequest, compileNameRegex, parseDuration, shapePolicy, shapePromResult, buildAlertsFilter, shapeAlert, MAX_POINTS_PER_SERIES } from "./metrics.js";
 
 const NOW = 1_800_000_000;
 
@@ -52,4 +52,27 @@ test("shapes alert policies across condition kinds", () => {
   assert.equal(p.id, "123");
   assert.equal(p.enabled, true);
   assert.deepEqual(p.conditions[0], { name: "c", kind: "PrometheusQueryLanguage", query: "sum(x) > 100", duration: "30s", threshold: undefined, comparison: undefined });
+});
+
+test("alerts filter is built from validated values only", () => {
+  const now = Date.parse("2026-11-12T12:00:00Z");
+  assert.equal(buildAlertsFilter({ project: "my-proj-prod" }, now), 'open_time>="2026-11-11T12:00:00Z"');
+  assert.equal(
+    buildAlertsFilter({ project: "my-proj-prod", lookback: "2h", state: "OPEN" }, now),
+    'open_time>="2026-11-12T10:00:00Z" AND state="OPEN"',
+  );
+  assert.throws(() => buildAlertsFilter({ project: "my-proj-prod", since: '2026" OR 1=1 --' }));
+  assert.throws(() => buildAlertsFilter({ project: "my-proj-prod", state: 'OPEN" OR x' as never }));
+  assert.throws(() => buildAlertsFilter({ project: "my-proj-prod", since: "2026-11-01T00:00:00Z", lookback: "1h" }));
+});
+
+test("shapes an alert", () => {
+  const a = shapeAlert({
+    name: "projects/p/alerts/0abc",
+    state: "OPEN",
+    openTime: "2026-11-11T11:07:00Z",
+    policy: { name: "projects/p/alertPolicies/9", displayName: "GCLB other 5xx spike", severity: "ERROR" },
+    resource: { type: "https_lb_rule", labels: { url_map_name: "m" } },
+  });
+  assert.deepEqual([a.id, a.policyId, a.policy, a.state], ["0abc", "9", "GCLB other 5xx spike", "OPEN"]);
 });

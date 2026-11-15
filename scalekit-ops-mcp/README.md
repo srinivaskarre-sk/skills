@@ -1,11 +1,14 @@
 # scalekit-ops-mcp
 
-One read-only MCP server with nine tools:
+One read-only MCP server with the tools below:
 
 | Tool | What it does |
 |---|---|
 | `read_gcp_logs` | `gcloud logging read` (uses your `gcloud auth login`) |
 | `query_metrics` | PromQL range/instant query on Managed Prometheus — covers GCP metrics (LB, Redis, Pub/Sub) and scraped ones (`crdb_cloud_*`, `go_sql_*`, `kube_*`) |
+| `kube_get` | `kubectl get` of `rollouts` (image tag running, replicas, Healthy/Paused), `pods` (restarts, last terminated reason), `hpa`, `events` (Warning-only or per object) |
+| `kube_top_pods` | `kubectl top pods` — live CPU/memory per pod |
+| `kube_logs` | `kubectl logs` of one container, <= 200 lines from the last 1h |
 | `list_metrics` | metric names matching a regex |
 | `describe_metric_series` | labels, label values and sample series for a selector |
 | `list_alert_policies` | alert policies with each condition's query, duration and threshold |
@@ -38,6 +41,12 @@ If no cluster has credentials, the SQL tools are simply not registered and logs 
 - Only `gcloud logging read` is executed (execFile, no shell; filter after `--`).
 - Limit capped at 500 entries, 200KB output, 30s timeout, default window 1h.
 - Optional `ALLOWED_PROJECTS=proj-a,proj-b` restricts `project`.
+
+## Kubernetes tools
+- Only `kubectl get`, `top pods` and `logs` are built (execFile, no shell). Resource is an enum (`rollouts`, `pods`, `hpa`, `events`); secrets and configmaps are not reachable, and there is no `describe`/`exec`/`port-forward` (describe prints literal env values).
+- Context and namespace are allowlisted: `KUBE_CONTEXTS` (default `prd-us,prd-eu`) and `KUBE_NAMESPACES` (default `scalekit`). Names and label selectors are validated so they can't be parsed as flags.
+- Uses your kubeconfig, which usually has write access: the code-level verb restriction is the guard, not RBAC. 100KB output, 30s timeout; logs capped at 200 lines / 1h.
+- Needs `kubectl` on the host that runs this server; clusters must be reachable from it.
 
 ## Metrics tools
 - Only `GET`s to `monitoring.googleapis.com` (Prometheus `query`, `query_range`, `series`, `label/__name__/values`; v3 `alertPolicies`). No write endpoint is reachable.

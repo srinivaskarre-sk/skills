@@ -27,9 +27,12 @@ last 7 days.
 
 This skill is **read-only**: it only issues `gcloud logging read|tail`, `gcloud redis
 instances list|describe`, read-only `GET`s against the Cloud Monitoring `timeSeries` API
-(step 6), `gh pr list|view`, and `git log` — or, in a cloud session, the equivalent read-only
+(step 6), `gh pr list|view`, `git log`, and the read-only `kubectl` verbs listed in step 6
+("Live cluster state") — or, in a cloud session, the equivalent read-only
 `scalekit-ops-mcp` tools (see "Runtime"). It never writes to or mutates GCP, GitHub, or
-the cluster.
+the cluster. The developer's kubeconfig typically has write access (`kubectl auth can-i
+delete pods` → yes), so the verb allowlist in step 6 is the only guard: never run any
+other `kubectl` verb.
 
 **A bad window is not always a bad release.** The 2026-10-26 incident (see "Incident
 playbook" at the bottom) had no PR merged in the preceding 6h — it was load-driven (HPA
@@ -81,6 +84,9 @@ the report.
 | `gcloud alpha monitoring policies list` | `list_alert_policies` `{nameRegex}` | |
 | metric discovery | `list_metrics` `{nameRegex}`, `describe_metric_series` `{selector}` | Run `describe_metric_series` before filtering on a label you haven't seen. |
 | `gcloud redis instances list/describe` | none | Use Redis metrics; for admin actions use `read_gcp_logs` with the `protoPayload.serviceName="redis.googleapis.com"` filter from step 6. |
+| `kubectl get` (step 6, "Live cluster state") | `kube_get` `{context, resource: rollouts\|pods\|hpa\|events, name?, selector?, warningsOnly?, involvedObject?}` | `context` is `prd-us` or `prd-eu`; `namespace` defaults to `scalekit`. If the tool is missing (older server), use the k8s events log query in step 6 and say "live cluster state unavailable". |
+| `kubectl top pods` | `kube_top_pods` `{context, selector?}` | |
+| `kubectl logs` | `kube_logs` `{context, pod, container: "scalekit", since?, tail?}` | max 200 lines / 1h. There is no MCP `describe`: use `kube_get` `events` with `involvedObject: <pod>` instead. |
 | SQL against the DB | `list_tables` → `query_table` | Only allowlisted tables, environment-scoped. |
 | `gh pr list/view`, `git log/diff` | — (not in MCP) | Use `gh`/`git` if the session has them and a `scalekit` checkout; otherwise report "release anchor unavailable" and continue with the infra checks. |
 
@@ -370,6 +376,48 @@ gcloud logging read 'logName=~"events" jsonPayload.involvedObject.name=~"^authen
 A burst of `ScalingReplicaSet ... from N to M` on the *same* image tag, with no merged PR,
 is an HPA scale-out (load), not a deploy. Compare the image tag in `Pulled` events with
 the previous one to confirm.
+
+**Live cluster state (`kubectl` locally, or the `kube_*` MCP tools — see the mapping table)** — what is running *right now*, which the
+log-based event queries can only infer. Contexts: production US `prd-us`, production EU
+`prd-eu` (verify with `kubectl config get-contexts -o name`; staging is `stg-us`). Always pass
+`--context` and `-n scalekit` explicitly; never rely on the current context. Check **both**
+production contexts — EU can run a different tag than US (on 2026-11-13 the release was on
+US first).
+
+**Allowed verbs only: `get`, `top`, `describe`, `logs`, `config get-contexts`,
+`auth can-i`.** Never `delete`, `apply`, `patch`, `edit`, `scale`, `rollout
+restart|undo|promote|abort`, `argo rollouts` mutations, `exec`, `cp`, `port-forward`,
+`cordon|drain|taint`, or anything with `--force`. If a command isn't on this list, don't run
+it — hand it to the developer.
+
+```
+C=prd-us   # then repeat with prd-eu
+# image tag actually running + rollout progress (answers "did the release reach this region?")
+kubectl --context $C -n scalekit get rollout authentication
+kubectl --context $C -n scalekit get rollout authentication \
+  -o jsonpath='{.spec.template.spec.containers[*].image}{"\n"}'
+# pod age, readiness and restarts per pod (a fresh pod set = a rollout; restarts = crash loop)
+kubectl --context $C -n scalekit get pods -l app.scalekit.com/name=authentication
+# HPA: current vs max replicas and CPU target (load-driven scale-out check)
+kubectl --context $C -n scalekit get hpa authentication
+# live CPU/memory per pod (needs metrics-server)
+kubectl --context $C -n scalekit top pods | grep '^authentication'
+# last terminated reason per pod — OOMKilled / Error
+kubectl --context $C -n scalekit get pods -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.status.containerStatuses[*].restartCount}{" "}{.status.containerStatuses[*].lastState.terminated.reason}{"\n"}{end}' | grep '^authentication'
+# recent warnings (Unhealthy / BackOff / OOM / Failed)
+kubectl --context $C -n scalekit get events --sort-by=.lastTimestamp | grep -iE 'Unhealthy|OOM|BackOff|Failed'
+# a specific pod's startup or crash cause, last 15 minutes, capped
+# (app container is `scalekit`; the pod also runs a `flagd` sidecar)
+kubectl --context $C -n scalekit describe pod <pod>
+kubectl --context $C -n scalekit logs <pod> -c scalekit --since=15m --tail=200
+```
+
+Interpretation: all pods `UP-TO-DATE` with the new image and restarts `0` means the rollout is
+complete and stable; `DESIRED` ≠ `AVAILABLE` or `Unhealthy` events means it is still rolling
+or stuck. HPA `REPLICAS` near `MAXPODS` means capacity, not a release, is the problem. Treat
+`kubectl logs` output like any other log, and don't paste `describe pod` output (it prints literal env var values): the ground rules about never printing tokens, OTPs
+and magic links apply, and prefer `gcloud logging read` for anything beyond a single pod's
+recent lines. Report the image tag per region in the report's `Scaling:` line.
 
 ## 7. Report
 

@@ -9,6 +9,7 @@ import { audit, AUDIT_LOG_FILE } from "./audit.js";
 import { CLUSTER_NAMES, closePools, configuredClusters, execute } from "./db.js";
 import { DEFAULT_LIMIT as LOG_DEFAULT_LIMIT, MAX_LIMIT as LOG_MAX_LIMIT, SEVERITIES, readLogs } from "./gcloud.js";
 import { DEFAULT_RESULTS as MAIL_DEFAULT_RESULTS, FORMATS as MAIL_FORMATS, MAX_RESULTS as MAIL_MAX_RESULTS, configuredMailProviders, fetchMail, getMail, getMailThread, listMailLabels } from "./mail.js";
+import { DEFAULT_TAIL as KUBE_DEFAULT_TAIL, MAX_TAIL as KUBE_MAX_TAIL, RESOURCES, buildGetArgs, buildLogsArgs, buildTopArgs, runKubectl } from "./kube.js";
 import { describeSeries, listAlertPolicies, listAlerts, listMetricNames, MAX_ALERTS, MAX_POINTS_PER_SERIES, MAX_SERIES, queryPromql } from "./metrics.js";
 import { buildSelect, DEFAULT_LIMIT, MAX_LIMIT, OPS, validateSchema, type Schema } from "./query.js";
 import { DEFAULT_LIMIT as WH_DEFAULT_LIMIT, MAX_LIMIT as WH_MAX_LIMIT, openWebhookStore } from "./webhooks.js";
@@ -138,6 +139,65 @@ function buildServer(): McpServer {
       annotations: readOnly,
     },
     metricsTool("query_metrics", queryPromql),
+  );
+
+  // Kubernetes tools: read-only `kubectl get|top|logs` with the operator's kubeconfig, against allowlisted contexts.
+  const kubeTarget = {
+    context: z.string().describe(`kubectl context, one of KUBE_CONTEXTS (default prd-us, prd-eu)`),
+    namespace: z.string().optional().describe("Namespace, one of KUBE_NAMESPACES (default scalekit)"),
+  };
+  const kubeSelector = z.string().optional().describe("Label selector, e.g. app.scalekit.com/name=authentication");
+
+  server.registerTool(
+    "kube_get",
+    {
+      title: "kubectl get",
+      description:
+        "Read-only `kubectl get`. `rollouts` shows desired/current/updated/available replicas and the image tag running (is a release live in this region, still rolling, or stuck); " +
+        "`pods` shows phase, restarts, last terminated reason (OOMKilled/Error), start time and images; `hpa` shows replicas vs max and CPU target; " +
+        "`events` are sorted by time, optionally Warning-only or about one object (pass the pod name as involvedObject). Secrets and configmaps are not available.",
+      inputSchema: {
+        ...kubeTarget,
+        resource: z.enum(RESOURCES),
+        name: z.string().optional().describe("Object name, e.g. authentication"),
+        selector: kubeSelector,
+        warningsOnly: z.boolean().optional().describe("events only: type=Warning"),
+        involvedObject: z.string().optional().describe("events only: name of the object the events are about"),
+      },
+      annotations: readOnly,
+    },
+    metricsTool("kube_get", async (a: Parameters<typeof buildGetArgs>[0]) => runKubectl(buildGetArgs(a))),
+  );
+
+  server.registerTool(
+    "kube_top_pods",
+    {
+      title: "kubectl top pods",
+      description: "Read-only live CPU and memory per pod (`kubectl top pods`, needs metrics-server).",
+      inputSchema: { ...kubeTarget, selector: kubeSelector },
+      annotations: readOnly,
+    },
+    metricsTool("kube_top_pods", async (a: Parameters<typeof buildTopArgs>[0]) => runKubectl(buildTopArgs(a))),
+  );
+
+  server.registerTool(
+    "kube_logs",
+    {
+      title: "kubectl logs",
+      description:
+        `Read-only recent log lines of one container (\`kubectl logs\`), at most ${KUBE_MAX_TAIL} lines from the last 1h, newest kept. ` +
+        "The app container is `scalekit` (pods also run a `flagd` sidecar). Prefer read_gcp_logs for anything beyond one pod's recent lines, " +
+        "and never repeat tokens, OTPs or magic links from the output.",
+      inputSchema: {
+        ...kubeTarget,
+        pod: z.string().describe("Pod name"),
+        container: z.string().describe("Container name, e.g. scalekit"),
+        since: z.string().optional().describe("Window, e.g. 90s, 15m, 1h (default 15m, max 1h)"),
+        tail: z.number().int().min(1).max(KUBE_MAX_TAIL).optional().describe(`Max lines (default ${KUBE_DEFAULT_TAIL})`),
+      },
+      annotations: readOnly,
+    },
+    metricsTool("kube_logs", async (a: Parameters<typeof buildLogsArgs>[0]) => runKubectl(buildLogsArgs(a))),
   );
 
   server.registerTool(
@@ -479,7 +539,7 @@ function shutdown(reason: string) {
 }
 
 http.listen(PORT, "127.0.0.1", () => {
-  console.log(`scalekit-ops-mcp listening on http://127.0.0.1:${PORT}/mcp (read-only; logs + SQL SELECT over ${Object.keys(schema).length} tables, clusters: ${clusters.join(", ") || "none configured - SQL tools disabled"})`);
+  console.log(`scalekit-ops-mcp listening on http://127.0.0.1:${PORT}/mcp (read-only; logs + kubectl get/top/logs + SQL SELECT over ${Object.keys(schema).length} tables, clusters: ${clusters.join(", ") || "none configured - SQL tools disabled"})`);
   console.log(webhooksEnabled ? `Webhook ingestion: POST /webhooks/<source> (token from WEBHOOK_TOKEN)` : `Webhook ingestion disabled (set WEBHOOK_TOKEN, >= 16 chars); stored webhooks still readable via read_webhooks`);
   printKey();
   console.log(`Audit log: ${AUDIT_LOG_FILE}`);

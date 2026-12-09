@@ -1,39 +1,1151 @@
 {
   "tables": {
-    "environments": {
-      "columns": ["id", "workspace_id", "name", "domain", "cname", "cname_status", "region", "env_type", "updated_at"]
-    },
-    "organizations": {
+    "api_tokens": {
       "scopeColumn": "environment_id",
-      "columns": ["id", "environment_id", "name", "slug", "external_id", "region", "deleted_at", "updated_at"]
+      "columns": [
+        "id",
+        "environment_id",
+        "organization_id",
+        "user_id",
+        "description",
+        "expiry",
+        "expires_at",
+        "deleted_at",
+        "updated_at"
+      ]
+    },
+    "applications": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "id",
+        "updated_at",
+        "environment_id",
+        "type",
+        "name",
+        "description",
+        "resource_id",
+        "third_party",
+        "scopes"
+      ]
+    },
+    "ar_internal_metadata": {
+      "columns": [
+        "value",
+        "created_at",
+        "updated_at"
+      ]
+    },
+    "ar_schema_migrations": {
+      "columns": [
+        "version"
+      ]
+    },
+    "auth_logs": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "id",
+        "organization_id",
+        "environment_id",
+        "auth_request_id",
+        "connection_id",
+        "auth_request",
+        "status",
+        "expires_at",
+        "updated_at",
+        "connection_ids",
+        "crdb_internal_id_shard_16"
+      ]
+    },
+    "auth_metrics_snapshot": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "id",
+        "environment_id",
+        "first_activity",
+        "last_activity",
+        "last_computed_at",
+        "created_at",
+        "updated_at",
+        "counts"
+      ]
+    },
+    "billing_accounts": {
+      "columns": [
+        "id",
+        "workspace_id",
+        "stripe_customer_id",
+        "metronome_customer_id",
+        "catalog_version",
+        "billing_mode",
+        "billing_subscription_id",
+        "card_status",
+        "status",
+        "payment_status",
+        "updated_at",
+        "rowid",
+        "payment_status_event_at"
+      ]
+    },
+    "billing_catalog_item_maps": {
+      "columns": [
+        "id",
+        "catalog_version",
+        "metronome_product_id",
+        "metronome_metric_id",
+        "metronome_rate_card_id",
+        "updated_at",
+        "rowid"
+      ]
+    },
+    "billing_connection_accrual_periods": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "id",
+        "billing_contract_id",
+        "environment_id",
+        "period_start",
+        "revision",
+        "emissions",
+        "updated_at",
+        "rowid"
+      ]
+    },
+    "billing_contract_terms": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "id",
+        "billing_contract_id",
+        "environment_id",
+        "workspace_id",
+        "version",
+        "catalog_version",
+        "plan_vector",
+        "purchased_add_ons",
+        "negotiated_overrides",
+        "reason",
+        "effective_from",
+        "effective_until",
+        "sync_status",
+        "updated_at",
+        "rowid"
+      ]
+    },
+    "billing_contracts": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "id",
+        "billing_account_id",
+        "workspace_id",
+        "environment_id",
+        "metronome_contract_id",
+        "catalog_version",
+        "plan_vector",
+        "status",
+        "billing_anchor_date",
+        "billing_frequency",
+        "updated_at",
+        "rowid",
+        "purchased_add_ons",
+        "negotiated_overrides",
+        "current_terms_id"
+      ]
+    },
+    "billing_proration_periods": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "id",
+        "billing_contract_id",
+        "environment_id",
+        "period_start",
+        "predecessor_period_id",
+        "updated_at",
+        "rowid"
+      ]
+    },
+    "billing_prorations": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "id",
+        "billing_proration_period_id",
+        "billing_contract_id",
+        "environment_id",
+        "period_start",
+        "expires_at",
+        "object_type",
+        "object_id",
+        "metric",
+        "state",
+        "last_transition_day",
+        "contribution",
+        "revision",
+        "emissions",
+        "updated_at",
+        "rowid"
+      ]
+    },
+    "billing_subscriptions": {
+      "columns": [
+        "updated_at",
+        "id",
+        "workspace_id",
+        "subscription_id",
+        "payment_status",
+        "items",
+        "last_synced_at",
+        "sync_status",
+        "billing_cycle_start",
+        "billing_cycle_end",
+        "plan_name"
+      ]
+    },
+    "billing_sync_outbox": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "id",
+        "billing_contract_id",
+        "environment_id",
+        "workspace_id",
+        "kind",
+        "terms_id",
+        "effective_at",
+        "status",
+        "attempts",
+        "next_attempt_at",
+        "last_error",
+        "updated_at",
+        "rowid"
+      ]
+    },
+    "billing_terms_entitlements": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "id",
+        "terms_id",
+        "environment_id",
+        "kind",
+        "enabled",
+        "quantity",
+        "unlimited",
+        "scalar_value",
+        "on_exceed",
+        "source",
+        "updated_at",
+        "rowid",
+        "set_in_terms_id"
+      ]
+    },
+    "connected_accounts": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "updated_at",
+        "id",
+        "environment_id",
+        "connection_id",
+        "identifier",
+        "status",
+        "authorization_type",
+        "provider",
+        "last_used_at",
+        "api_config",
+        "provider_tenant_id",
+        "oauth_client_id",
+        "revoked_provider_tenant_id",
+        "provider_identity_revoked_at",
+        "revoked_provider_identity_history",
+        "provider_user_id"
+      ]
     },
     "connections": {
       "scopeColumn": "environment_id",
-      "columns": ["id", "environment_id", "organization_id", "connection_type", "provider", "status", "enabled", "deleted", "updated_at"]
+      "columns": [
+        "updated_at",
+        "id",
+        "environment_id",
+        "organization_id",
+        "connection_type",
+        "provider",
+        "status",
+        "enabled",
+        "debug_enabled",
+        "deleted",
+        "auth_mode"
+      ]
     },
-    "users": {
-      "scopeColumn": "environment_id",
-      "columns": ["id", "environment_id", "email", "external_id", "updated_at"]
+    "dashboard_roles": {
+      "columns": [
+        "id",
+        "workspace_id",
+        "name",
+        "display_name",
+        "description",
+        "permissions",
+        "fga_synced",
+        "updated_at",
+        "rowid"
+      ]
     },
-    "user_profiles": {
+    "directories": {
       "scopeColumn": "environment_id",
-      "columns": ["id", "environment_id", "email_verified", "phone_number_verified", "locale", "groups", "updated_at"]
+      "columns": [
+        "id",
+        "directory_type",
+        "organization_id",
+        "environment_id",
+        "last_sync_at",
+        "enabled",
+        "provider",
+        "status",
+        "updated_at",
+        "deleted_at"
+      ]
     },
-    "memberships": {
-      "scopeColumn": "environment_id",
-      "columns": ["id", "environment_id", "organization_id", "user_id", "user_profile_id", "external_id", "status", "provisioning_method", "role_ids", "updated_at"]
+    "directory_group_users": {
+      "columns": [
+        "directory_group_id",
+        "directory_user_id"
+      ]
     },
-    "invites": {
+    "directory_groups": {
       "scopeColumn": "environment_id",
-      "columns": ["id", "environment_id", "organization_id", "membership_id", "user_id", "invited_by", "email", "link_id", "status", "expiry", "accepted_at", "resent_at", "resent_count", "deleted_at", "updated_at"]
+      "columns": [
+        "updated_at",
+        "organization_id",
+        "environment_id",
+        "external_id",
+        "directory_id",
+        "directory_resource_type",
+        "directory_resource_status",
+        "version",
+        "schema",
+        "created_at",
+        "id",
+        "display_name"
+      ]
     },
-    "links": {
+    "directory_users": {
       "scopeColumn": "environment_id",
-      "columns": ["id", "environment_id", "entity", "frequency", "status", "scope", "redirect_uri", "created_for", "expiry", "updated_at"]
+      "columns": [
+        "updated_at",
+        "organization_id",
+        "environment_id",
+        "external_id",
+        "directory_id",
+        "directory_resource_type",
+        "directory_resource_status",
+        "version",
+        "schema",
+        "created_at",
+        "id",
+        "active",
+        "user_name",
+        "fsa_user_sync_time"
+      ]
+    },
+    "docs_chunks": {
+      "columns": [
+        "id",
+        "source_path",
+        "public_url",
+        "product",
+        "page_title",
+        "heading_trail",
+        "heading_anchor",
+        "content",
+        "embedding_model",
+        "embedded_at",
+        "indexed_sha",
+        "updated_at",
+        "rowid",
+        "embedding",
+        "search_tsv"
+      ]
+    },
+    "docs_embedding_cache": {
+      "columns": [
+        "id",
+        "embedding_model",
+        "dims",
+        "last_used_at",
+        "updated_at",
+        "rowid",
+        "embedding"
+      ]
+    },
+    "docs_index_state": {
+      "columns": [
+        "id",
+        "source",
+        "last_indexed_sha",
+        "last_indexed_at",
+        "last_run_at",
+        "last_run_status",
+        "last_error",
+        "chunk_count",
+        "embed_calls",
+        "embedded_chunks",
+        "cache_hits",
+        "updated_at",
+        "rowid",
+        "lease_owner",
+        "lease_expires_at",
+        "indexed_embedding_model"
+      ]
+    },
+    "domains": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "updated_at",
+        "id",
+        "environment_id",
+        "organization_id",
+        "connection_id",
+        "domain",
+        "verification_status",
+        "created_by",
+        "domain_type",
+        "verification_method"
+      ]
+    },
+    "email_servers": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "id",
+        "updated_at",
+        "environment_id",
+        "server_type",
+        "provider",
+        "enabled"
+      ]
+    },
+    "email_templates": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "id",
+        "environment_id",
+        "organization_id",
+        "usecase",
+        "enabled",
+        "updated_at",
+        "subject",
+        "html_content",
+        "plain_content"
+      ]
     },
     "environment_settings": {
       "scopeColumn": "environment_id",
-      "columns": ["id", "environment_id", "setting_type", "updated_at"]
+      "columns": [
+        "updated_at",
+        "id",
+        "environment_id",
+        "setting_type"
+      ]
+    },
+    "environments": {
+      "columns": [
+        "updated_at",
+        "id",
+        "workspace_id",
+        "name",
+        "domain",
+        "cname",
+        "region",
+        "env_type",
+        "cname_status",
+        "webhook_provider_id",
+        "logstream_provider_id",
+        "trigger_webhook_provider_id"
+      ]
+    },
+    "events": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "updated_at",
+        "id",
+        "environment_id",
+        "type",
+        "occurred_at",
+        "actor_id",
+        "actor_type",
+        "tenant_id",
+        "target_id",
+        "target_type",
+        "source",
+        "spec_version",
+        "expires_at",
+        "crdb_internal_id_shard_16",
+        "crdb_internal_occurred_at_type_shard_16"
+      ]
+    },
+    "gateway_configurations": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "id",
+        "environment_id",
+        "application_id",
+        "organization_id",
+        "enabled",
+        "updated_at",
+        "rowid",
+        "everyone_group_id"
+      ]
+    },
+    "gateway_groups": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "id",
+        "environment_id",
+        "organization_id",
+        "source",
+        "directory_group_id",
+        "builtin_name",
+        "is_builtin",
+        "display_name",
+        "description",
+        "created_by",
+        "updated_at",
+        "rowid"
+      ]
+    },
+    "goose_db_version": {
+      "columns": [
+        "id",
+        "version_id",
+        "is_applied",
+        "tstamp"
+      ]
+    },
+    "group_connection_grants": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "id",
+        "environment_id",
+        "group_id",
+        "connection_id",
+        "policy_mode",
+        "updated_at",
+        "rowid"
+      ]
+    },
+    "group_tool_policy": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "id",
+        "environment_id",
+        "group_id",
+        "connection_id",
+        "tool_name",
+        "mode",
+        "updated_at",
+        "rowid"
+      ]
+    },
+    "interceptors": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "id",
+        "environment_id",
+        "display_name",
+        "description",
+        "trigger_point",
+        "interceptor_type",
+        "api_url",
+        "request_method",
+        "timeout",
+        "failure_policy",
+        "request_template",
+        "response_template",
+        "enabled",
+        "last_executed_at",
+        "updated_at",
+        "deleted_at"
+      ]
+    },
+    "invites": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "id",
+        "organization_id",
+        "environment_id",
+        "membership_id",
+        "user_id",
+        "invited_by",
+        "invitee_name",
+        "email",
+        "link_id",
+        "status",
+        "expiry",
+        "accepted_at",
+        "resent_at",
+        "resent_times",
+        "deleted_at",
+        "updated_at",
+        "expires_at",
+        "resent_count"
+      ]
+    },
+    "keys": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "id",
+        "kms_version",
+        "status",
+        "rotated_at",
+        "provider",
+        "environment_id",
+        "version",
+        "wrapped_by_master_version",
+        "algorithm",
+        "updated_at",
+        "deleted_at",
+        "activated_at"
+      ]
+    },
+    "links": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "updated_at",
+        "id",
+        "entity",
+        "frequency",
+        "status",
+        "redirect_uri",
+        "scope",
+        "created_for",
+        "expiry",
+        "environment_id"
+      ]
+    },
+    "log_streams": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "id",
+        "environment_id",
+        "provider",
+        "display_name",
+        "enabled",
+        "svix_endpoint_id",
+        "addressing",
+        "event_types",
+        "created_at",
+        "updated_at",
+        "rowid",
+        "last_test_succeeded_at"
+      ]
+    },
+    "manual_group_members": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "group_id",
+        "user_id",
+        "environment_id",
+        "added_by",
+        "added_at",
+        "rowid"
+      ]
+    },
+    "members": {
+      "columns": [
+        "updated_at",
+        "id",
+        "workspace_id",
+        "user_id",
+        "role",
+        "workspace_ids"
+      ]
+    },
+    "memberships": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "updated_at",
+        "id",
+        "environment_id",
+        "organization_id",
+        "user_id",
+        "external_id",
+        "role",
+        "status",
+        "user_profile_id",
+        "role_ids",
+        "provisioning_method"
+      ]
+    },
+    "oidc_client_secrets": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "updated_at",
+        "id",
+        "client_id",
+        "environment_id",
+        "created_by",
+        "last_used_at",
+        "expire_at",
+        "status",
+        "auto_delete_at"
+      ]
+    },
+    "oidc_clients": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "updated_at",
+        "id",
+        "environment_id",
+        "redirect_uris",
+        "default_redirect_uri",
+        "response_types",
+        "grant_types",
+        "clock_skew",
+        "post_logout_redirect_uri_globs",
+        "redirect_uri_globs",
+        "initiate_login_uri",
+        "object_id",
+        "name",
+        "description",
+        "custom_claims",
+        "back_channel_logout_uris",
+        "client_type",
+        "is_dcr",
+        "auto_delete_at"
+      ]
+    },
+    "organization_settings": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "updated_at",
+        "id",
+        "environment_id",
+        "organization_id",
+        "setting_type"
+      ]
+    },
+    "organizations": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "updated_at",
+        "id",
+        "environment_id",
+        "name",
+        "external_id",
+        "region",
+        "deleted_at",
+        "slug"
+      ]
+    },
+    "permissions": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "id",
+        "environment_id",
+        "name",
+        "display_name",
+        "description",
+        "tags",
+        "updated_at"
+      ]
+    },
+    "provider_identities": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "id",
+        "environment_id",
+        "connection_id",
+        "user_id",
+        "external_user_id",
+        "connection_provider_name",
+        "connection_provider_type",
+        "last_synced_at",
+        "last_login_at",
+        "updated_at",
+        "deleted_at"
+      ]
+    },
+    "providers": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "id",
+        "identifier",
+        "display_name",
+        "description",
+        "categories",
+        "auth_patterns",
+        "updated_at",
+        "image_source",
+        "display_priority",
+        "show_coming_soon",
+        "proxy_url",
+        "proxy_enabled",
+        "environment_id"
+      ]
+    },
+    "role_permissions": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "id",
+        "environment_id",
+        "role_id",
+        "permission_id",
+        "updated_at",
+        "permission_name"
+      ]
+    },
+    "schema_lock": {
+      "columns": [
+        "lock_id"
+      ]
+    },
+    "schema_migrations": {
+      "columns": [
+        "version",
+        "dirty"
+      ]
+    },
+    "secrets": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "updated_at",
+        "id",
+        "environment_id",
+        "tenant_id",
+        "tenant_type",
+        "status",
+        "expire_at",
+        "last_used",
+        "deleted_at"
+      ]
+    },
+    "signing_keys": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "updated_at",
+        "id",
+        "environment_id",
+        "status"
+      ]
+    },
+    "support_agent_pending_writes": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "id",
+        "environment_id",
+        "conversation_id",
+        "member_id",
+        "tool_name",
+        "full_method",
+        "arguments",
+        "summary",
+        "status",
+        "expires_at",
+        "resolved_at",
+        "resolved_by_member_id",
+        "failure_reason",
+        "failure_class",
+        "updated_at",
+        "rowid"
+      ]
+    },
+    "support_conversations": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "id",
+        "environment_id",
+        "member_id",
+        "client_thread_id",
+        "updated_at",
+        "rowid",
+        "compacted_summary",
+        "compacted_through_message_id",
+        "compacted_at"
+      ]
+    },
+    "support_messages": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "id",
+        "conversation_id",
+        "environment_id",
+        "role",
+        "content",
+        "updated_at",
+        "rowid"
+      ]
+    },
+    "tokens": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "updated_at",
+        "id",
+        "type",
+        "claims",
+        "subject",
+        "expiry",
+        "active",
+        "environment_id",
+        "region",
+        "description",
+        "organization_id",
+        "status",
+        "claims_client_id",
+        "claims_sub"
+      ]
+    },
+    "tool_call_logs": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "id",
+        "updated_at",
+        "expires_at",
+        "environment_id",
+        "workspace_id",
+        "execution_id",
+        "agent_run_id",
+        "tool_name",
+        "provider",
+        "connected_account_id",
+        "connection_id",
+        "connection_name",
+        "identifier",
+        "user_id",
+        "organization_id",
+        "source",
+        "status",
+        "error_tier",
+        "error_code",
+        "error_message",
+        "duration_ms",
+        "started_at",
+        "resource_id",
+        "agent_id",
+        "source_path",
+        "crdb_internal_id_shard_16"
+      ]
+    },
+    "tool_collection_runs": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "id",
+        "provider_id",
+        "environment_id",
+        "trigger_source",
+        "status",
+        "total_endpoints",
+        "tools_created",
+        "tools_updated",
+        "skipped_tools",
+        "error_message",
+        "created_at",
+        "updated_at",
+        "started_at",
+        "finished_at",
+        "rowid",
+        "attempts",
+        "outcome_published_at",
+        "tools_deleted"
+      ]
+    },
+    "tools": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "updated_at",
+        "id",
+        "name",
+        "schema_version",
+        "tool_version",
+        "provider",
+        "definition",
+        "tags",
+        "is_default",
+        "type",
+        "environment_id",
+        "connected_account_id",
+        "discovered_at",
+        "embedding",
+        "search_tsv",
+        "embedding_model",
+        "embedded_at"
+      ]
+    },
+    "totp_secrets": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "id",
+        "environment_id",
+        "user_id",
+        "issuer",
+        "account_name",
+        "last_used_at",
+        "is_enabled",
+        "updated_at"
+      ]
+    },
+    "trigger_cursors": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "id",
+        "environment_id",
+        "subscription_id",
+        "position",
+        "position_updated_at",
+        "last_run_at",
+        "last_error",
+        "failure_streak",
+        "backoff_until",
+        "backoff_attempt",
+        "blocking_position",
+        "blocking_streak",
+        "updated_at",
+        "abandoned_keys",
+        "resume_since",
+        "resume_newest"
+      ]
+    },
+    "trigger_definitions": {
+      "columns": [
+        "id",
+        "provider",
+        "name",
+        "trigger_version",
+        "schema_version",
+        "mode",
+        "definition",
+        "updated_at"
+      ]
+    },
+    "trigger_ingress_endpoints": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "id",
+        "environment_id",
+        "connection_id",
+        "connected_account_id",
+        "scope",
+        "updated_at",
+        "rotation_deadline_at",
+        "revoked_at"
+      ]
+    },
+    "trigger_provider_identities": {
+      "columns": [
+        "id",
+        "provider",
+        "tenant_path",
+        "user_path",
+        "updated_at"
+      ]
+    },
+    "trigger_subscriptions": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "id",
+        "environment_id",
+        "connected_account_id",
+        "connection_id",
+        "provider",
+        "trigger_name",
+        "status",
+        "requested_interval_seconds",
+        "effective_interval_seconds",
+        "filter",
+        "updated_at"
+      ]
+    },
+    "user_consents": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "updated_at",
+        "id",
+        "client_id",
+        "external_user_id",
+        "scopes",
+        "resource_id",
+        "environment_id",
+        "is_xaa"
+      ]
+    },
+    "user_profiles": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "updated_at",
+        "id",
+        "environment_id",
+        "membership_id",
+        "first_name",
+        "last_name",
+        "email_verified",
+        "name",
+        "locale",
+        "given_name",
+        "family_name",
+        "preferred_username",
+        "phone_number_verified",
+        "picture",
+        "gender",
+        "groups"
+      ]
+    },
+    "user_sessions": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "updated_at",
+        "id",
+        "organization_ids",
+        "environment_id",
+        "identity",
+        "expiry",
+        "last_active",
+        "status",
+        "deleted",
+        "absolute_expiry",
+        "idle_session_timeout",
+        "session_type",
+        "active_organization_id",
+        "authorized_clients"
+      ]
+    },
+    "users": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "updated_at",
+        "id",
+        "environment_id",
+        "organization_id",
+        "first_name",
+        "last_name",
+        "email",
+        "external_id"
+      ]
+    },
+    "web_authn_credentials": {
+      "scopeColumn": "environment_id",
+      "columns": [
+        "id",
+        "environment_id",
+        "user_id",
+        "attestation_type",
+        "aaguid",
+        "transports",
+        "backup_eligible",
+        "backup_state",
+        "user_present",
+        "user_verified",
+        "sign_count",
+        "authenticator_flags",
+        "authenticator_extensions",
+        "authenticator_attachment",
+        "client_extensions",
+        "updated_at",
+        "deleted_at",
+        "display_name"
+      ]
+    },
+    "workspaces": {
+      "columns": [
+        "updated_at",
+        "id",
+        "name",
+        "region",
+        "billing_customer_id",
+        "billing_subscription_id",
+        "workspace_type"
+      ]
     }
   }
 }

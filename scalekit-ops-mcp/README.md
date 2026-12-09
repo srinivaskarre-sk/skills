@@ -9,6 +9,8 @@ One read-only MCP server with the tools below:
 | `kube_get` | `kubectl get` of `rollouts` (image tag running, replicas, Healthy/Paused), `pods` (restarts, last terminated reason), `hpa`, `events` (Warning-only or per object) |
 | `kube_top_pods` | `kubectl top pods` — live CPU/memory per pod |
 | `kube_logs` | `kubectl logs` of one container, <= 200 lines from the last 1h |
+| `list_traces` | Cloud Trace search — filter by root span, span name, method, url, min latency, HTTP status, labels or raw filter → trace ids with root span + latency |
+| `get_trace` | all spans of one trace id (parent/child, duration, labels); pair with `read_gcp_logs` on `trace="projects/<p>/traces/<id>"` |
 | `list_metrics` | metric names matching a regex |
 | `describe_metric_series` | labels, label values and sample series for a selector |
 | `list_alert_policies` | alert policies with each condition's query, duration and threshold |
@@ -31,6 +33,30 @@ ngrok http 8765          # only if a remote client needs it
 claude mcp add --transport http scalekit-ops http://127.0.0.1:8765/mcp --header "Authorization: Bearer <key>"
 ```
 If no cluster has credentials, the SQL tools are simply not registered and logs still work.
+
+## Agent tokens (local, headless agents)
+The key printed at start is for you (and a Claude cloud session you paste it into). Local agents mint their own short-lived token, scoped to the tools they name, from a Unix socket:
+
+```
+curl -s --unix-socket ~/.scalekit-ops/mint.sock -X POST http://x/token \
+  -d '{"tools":["read_gcp_logs","query_metrics"],"ttlSeconds":600,"label":"triage-bot"}'
+# -> {"token":"...","tokenId":"79229c2c181a","expiresAt":"...","tools":[...]}
+curl -s --unix-socket ~/.scalekit-ops/mint.sock -X DELETE http://x/token/<tokenId>   # revoke when done
+```
+
+- The agent must list every tool (no wildcard). Each one must be in `AGENT_ALLOWED_TOOLS` (default: all registered tools), or the request gets a 400 error.
+- The token only sees and can call those tools: the rest are left out of `tools/list` and calling one returns "Tool not found".
+- TTL is `ttlSeconds`. It defaults to `AGENT_TOKEN_TTL_SECONDS` (600) and is capped at the time left before auto-shutdown. Tokens are kept in memory only: they don't survive a restart, and rotating the operator key doesn't revoke them.
+- The socket is mode 0600 in a 0700 directory, so only your OS user can mint tokens. It isn't on TCP, so `ngrok` can't reach it. If the socket can't be created, agent tokens are turned off and the operator key still works.
+- Audit log: `token_minted` (id, label, tools, expiry), `token_revoked`, and `mcp_tool_call` (token id, label, tool) for every call.
+
+Handing the token to headless Claude:
+```
+TOKEN=$(curl -s --unix-socket ~/.scalekit-ops/mint.sock -X POST http://x/token -d '{"tools":["read_gcp_logs"]}' | jq -r .token)
+claude -p "..." --strict-mcp-config --mcp-config "$(jq -nc --arg t "$TOKEN" \
+  '{mcpServers:{"scalekit-ops":{type:"http",url:"http://127.0.0.1:8765/mcp",headers:{Authorization:("Bearer "+$t)}}}}')" \
+  --allowedTools mcp__scalekit-ops__read_gcp_logs
+```
 
 ## Shared safeguards
 - API key random per start, rotates every `KEY_TTL_MINUTES`, which defaults to `MAX_RUNTIME_MINUTES` (30), so it matches the auto-shutdown and acts as a backup if shutdown doesn't fire (old key revoked immediately). Never persisted.
@@ -58,7 +84,7 @@ Example — the "CockroachDB SQL connections > 100" alert: `list_alert_policies 
 
 ## SQL tools
 Clients send table, columns, filters, order and limit; the server builds the SQL. Raw SQL is never accepted.
-1. `tables.json` allowlist: only listed tables/columns; secrets excluded by omission. Identifiers are looked up (own-property) and quoted, never taken from client text.
+1. `tables.json` allowlist: only listed tables/columns, generated from the schema with `node scripts/gen-tables.mjs [cluster]` (metadata only; run `npm run build` first). Every table is listed; columns that look like secrets, keys, tokens, hashes or free-form blobs are dropped by name pattern, and tables without `environment_id` are queryable unscoped. Identifiers are looked up (own-property) and quoted, never taken from client text.
 2. Filters are `{column, op, value}` (fixed op enum) with `and`/`or`; every value is a bind parameter.
 3. Tables with `scopeColumn` force `environmentId` as a bound `AND` that `or` filters can't escape.
 4. Limit max 500 (fetches limit+1 to flag truncation), offset max 100k, depth 4, 20 conditions, 100 `in` values.

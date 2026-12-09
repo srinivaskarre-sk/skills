@@ -13,17 +13,21 @@ test("tables.json passes schema validation and covers the expected tables", () =
   }
 });
 
-test("every tenant table is forced to an environment scope", () => {
-  for (const [t, c] of Object.entries(schema)) if (t !== "environments") assert.equal(c.scopeColumn, "environment_id", t);
+test("every table with an environment_id column is forced to that scope", () => {
+  for (const [t, c] of Object.entries(schema)) {
+    if (c.columns.includes("environment_id")) assert.equal(c.scopeColumn, "environment_id", t);
+    else assert.equal(c.scopeColumn, undefined, t);
+  }
 });
 
 test("secret, token and free-form columns are never exposed", () => {
-  const forbidden = ["key_id", "key_hash", "key_ciphertext", "settings", "metadata", "custom_attributes", "raw_attributes", "verification_details", "txt_record_secret", "context", "flags"];
+  const forbidden = ["wrapped_dek", "backup_codes", "phone_number", "key_id", "key_hash", "key_ciphertext", "settings", "metadata", "custom_attributes", "raw_attributes", "verification_details", "txt_record_secret", "context", "flags"];
   for (const [t, c] of Object.entries(schema)) for (const col of c.columns) assert.ok(!forbidden.includes(col), `${t}.${col}`);
 });
 
 test("no column that the tables do not have (they carry updated_at only)", () => {
-  for (const [t, c] of Object.entries(schema)) {
+  for (const t of ["organizations", "users", "user_profiles", "memberships", "invites", "links", "environment_settings", "connections", "environments"]) {
+    const c = schema[t]!;
     assert.ok(!c.columns.includes("created_at"), `${t}.created_at`);
     assert.ok(!c.columns.includes("display_name"), `${t}.display_name`);
   }

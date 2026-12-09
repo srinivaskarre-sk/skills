@@ -92,10 +92,14 @@ export function compileNameRegex(v: string): RegExp {
   }
 }
 
+export function resetAccessToken() {
+  cachedToken = undefined;
+}
+
 let cachedToken: { value: string; expires: number } | undefined;
 
 /** Access token from the operator's own `gcloud auth login`. Never logged or returned to clients. */
-function accessToken(): Promise<string> {
+export function accessToken(): Promise<string> {
   if (cachedToken && cachedToken.expires > Date.now()) return Promise.resolve(cachedToken.value);
   return new Promise((resolve, reject) => {
     execFile(

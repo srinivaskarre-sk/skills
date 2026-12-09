@@ -1,7 +1,8 @@
 import { createServer, IncomingMessage, ServerResponse } from "node:http";
-import { randomBytes, timingSafeEqual } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { timingSafeEqual } from "node:crypto";
+import { chmodSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
@@ -11,8 +12,10 @@ import { DEFAULT_LIMIT as LOG_DEFAULT_LIMIT, MAX_LIMIT as LOG_MAX_LIMIT, SEVERIT
 import { DEFAULT_RESULTS as MAIL_DEFAULT_RESULTS, FORMATS as MAIL_FORMATS, MAX_RESULTS as MAIL_MAX_RESULTS, configuredMailProviders, fetchMail, getMail, getMailThread, listMailLabels } from "./mail.js";
 import { DEFAULT_TAIL as KUBE_DEFAULT_TAIL, MAX_TAIL as KUBE_MAX_TAIL, RESOURCES, buildGetArgs, buildLogsArgs, buildTopArgs, runKubectl } from "./kube.js";
 import { describeSeries, listAlertPolicies, listAlerts, listMetricNames, MAX_ALERTS, MAX_POINTS_PER_SERIES, MAX_SERIES, queryPromql } from "./metrics.js";
+import { DEFAULT_TRACES, MAX_SPANS, MAX_TRACES, TRACE_VIEWS, getTrace, listTraces } from "./traces.js";
 import { buildSelect, DEFAULT_LIMIT, MAX_LIMIT, OPS, validateSchema, type Schema } from "./query.js";
 import { DEFAULT_LIMIT as WH_DEFAULT_LIMIT, MAX_LIMIT as WH_MAX_LIMIT, openWebhookStore } from "./webhooks.js";
+import { TokenStore, parseMintRequest, type Principal } from "./tokens.js";
 
 try {
   process.loadEnvFile(".env");
@@ -24,7 +27,14 @@ const PORT = Number(process.env.PORT ?? 8765);
 const MAX_RUNTIME_MINUTES = Number(process.env.MAX_RUNTIME_MINUTES ?? 30);
 // Defaults to the auto-shutdown window, so rotation is only a backstop if the shutdown timer fails.
 const KEY_TTL_MINUTES = Number(process.env.KEY_TTL_MINUTES ?? MAX_RUNTIME_MINUTES);
-let apiKey = randomBytes(32).toString("hex");
+const STARTED_AT = Date.now();
+const SHUTDOWN_AT = STARTED_AT + MAX_RUNTIME_MINUTES * 60_000;
+const tokens = new TokenStore();
+let operatorKey = tokens.add({ label: "operator", tools: null, expiresAt: Date.now() + KEY_TTL_MINUTES * 60_000 });
+
+// Agent tokens: minted over a Unix socket (0600, so only this OS user) — never over TCP, so ngrok can't reach it.
+const MINT_SOCKET = resolve(process.env.MINT_SOCKET ?? join(homedir(), ".scalekit-ops", "mint.sock"));
+const AGENT_TOKEN_TTL_SECONDS = Number(process.env.AGENT_TOKEN_TTL_SECONDS ?? 600);
 
 const schema: Schema = JSON.parse(readFileSync(resolve(process.env.TABLES_FILE ?? "tables.json"), "utf8")).tables;
 validateSchema(schema);
@@ -38,12 +48,13 @@ if (WEBHOOK_TOKEN && !webhooksEnabled) console.error("WEBHOOK_TOKEN must be at l
 const webhookStore = openWebhookStore();
 
 function rotateKey() {
-  apiKey = randomBytes(32).toString("hex");
+  tokens.remove(operatorKey.principal.id);
+  operatorKey = tokens.add({ label: "operator", tools: null, expiresAt: Date.now() + KEY_TTL_MINUTES * 60_000 });
   printKey();
 }
 function printKey() {
-  const expires = new Date(Date.now() + KEY_TTL_MINUTES * 60_000).toISOString();
-  console.log(`[${new Date().toISOString()}] API key (valid until ${expires}): ${apiKey}`);
+  const expires = new Date(operatorKey.principal.expiresAt).toISOString();
+  console.log(`[${new Date().toISOString()}] API key (valid until ${expires}): ${operatorKey.token}`);
 }
 
 const scalar = z.union([z.string(), z.number(), z.boolean(), z.null()]);
@@ -56,8 +67,18 @@ const filter: z.ZodType = z.lazy(() =>
   ]),
 );
 
-function buildServer(): McpServer {
+/**
+ * `allowed` = tools this caller may use (null = all). Tools outside it are never registered, so the
+ * caller neither sees them in tools/list nor can call them. `seen` collects every tool name.
+ */
+function buildServer(allowed: ReadonlySet<string> | null = null, seen?: Set<string>): McpServer {
   const server = new McpServer({ name: "scalekit-ops-mcp", version: "0.2.0" });
+  const register = server.registerTool.bind(server);
+  server.registerTool = ((name: string, ...rest: unknown[]) => {
+    seen?.add(name);
+    if (allowed && !allowed.has(name)) return undefined;
+    return (register as (...a: unknown[]) => unknown)(name, ...rest);
+  }) as typeof server.registerTool;
 
   server.registerTool(
     "read_gcp_logs",
@@ -115,6 +136,51 @@ function buildServer(): McpServer {
     }
   };
   const readOnly = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
+
+  server.registerTool(
+    "list_traces",
+    {
+      title: "List Cloud Trace traces",
+      description:
+        "Read-only search of Cloud Trace (via the operator's gcloud credentials). Newest first, last 1h by default. " +
+        "Returns trace ids with root span name, start and latency. Filter with rootSpan, spanName, method, url, minLatency, httpStatus, labels, or a raw `filter` (Cloud Trace syntax). Then call get_trace for the span tree.",
+      inputSchema: {
+        project: z.string().describe("GCP project id, e.g. sk-production-3bc1"),
+        rootSpan: z.string().optional().describe("Root span name, e.g. /oauth/token (exact unless prefix=true)"),
+        spanName: z.string().optional().describe("Match traces containing a span with this name, e.g. grpc.Sent.CreateUser"),
+        prefix: z.boolean().optional().describe("Prefix-match rootSpan/spanName instead of exact"),
+        method: z.string().optional().describe("HTTP method, e.g. POST"),
+        url: z.string().optional().describe("URL substring/prefix match"),
+        minLatency: z.string().optional().describe("Only traces at least this slow, e.g. 500ms, 2s"),
+        httpStatus: z.number().int().optional().describe("HTTP status code, e.g. 500"),
+        labels: z.record(z.string(), z.string()).optional().describe("Span label equals, e.g. {\"/http/user_agent\": \"curl\"}"),
+        filter: z.string().optional().describe("Raw Cloud Trace filter, ANDed with the fields above"),
+        lookback: z.string().optional().describe("Relative window, e.g. 30m, 2h, 1d (max 7d; default 1h)"),
+        startTime: z.string().optional().describe("ISO-8601 start (or use lookback)"),
+        endTime: z.string().optional().describe("ISO-8601 end (default now)"),
+        view: z.enum(TRACE_VIEWS).optional().describe("ROOTSPAN (default) or MINIMAL"),
+        limit: z.number().int().min(1).max(MAX_TRACES).optional().describe(`Max traces (default ${DEFAULT_TRACES})`),
+      },
+      annotations: readOnly,
+    },
+    metricsTool("list_traces", listTraces),
+  );
+
+  server.registerTool(
+    "get_trace",
+    {
+      title: "Get a Cloud Trace trace",
+      description:
+        `Full span list for one trace id, sorted by start time (at most ${MAX_SPANS} spans), with parentSpanId, duration and labels. ` +
+        "Trace ids also appear on log entries (`trace: projects/<p>/traces/<id>`); read_gcp_logs with filter `trace=\"projects/<p>/traces/<id>\"` gives the matching logs.",
+      inputSchema: {
+        project: z.string().describe("GCP project id"),
+        traceId: z.string().describe("32-hex-character trace id"),
+      },
+      annotations: readOnly,
+    },
+    ({ project, traceId }) => metricsTool("get_trace", (a: { project: string; traceId: string }) => getTrace(a.project, a.traceId))({ project, traceId }),
+  );
 
   server.registerTool(
     "query_metrics",
@@ -445,13 +511,19 @@ function buildServer(): McpServer {
   return server;
 }
 
-function authorized(req: IncomingMessage): boolean {
+function authorized(req: IncomingMessage): Principal | null {
   const m = /^Bearer (.+)$/.exec(req.headers.authorization ?? "");
-  const presented = m?.[1] ?? (req.headers["x-api-key"] as string | undefined) ?? "";
-  const a = Buffer.from(presented);
-  const b = Buffer.from(apiKey);
-  return a.length === b.length && timingSafeEqual(a, b);
+  return tokens.verify(m?.[1] ?? (req.headers["x-api-key"] as string | undefined) ?? "");
 }
+
+// Every registered tool name, and the subset agent tokens may ever be given.
+const ALL_TOOLS = new Set<string>();
+buildServer(null, ALL_TOOLS).close();
+const AGENT_CEILING = new Set(
+  process.env.AGENT_ALLOWED_TOOLS === undefined
+    ? ALL_TOOLS
+    : process.env.AGENT_ALLOWED_TOOLS.split(",").map((t) => t.trim()).filter((t) => ALL_TOOLS.has(t)),
+);
 
 async function readRawBody(req: IncomingMessage): Promise<string> {
   const chunks: Buffer[] = [];
@@ -509,14 +581,17 @@ function reject(res: ServerResponse, status: number, message: string) {
 const http = createServer(async (req, res) => {
   if (req.url?.startsWith("/webhooks/")) return handleWebhook(req, res);
   if (!req.url?.startsWith("/mcp")) return reject(res, 404, "not found");
-  if (!authorized(req)) {
+  const principal = authorized(req);
+  if (!principal) {
     audit({ event: "auth_failed", remoteAddr: req.socket.remoteAddress, forwardedFor: req.headers["x-forwarded-for"], method: req.method });
     return reject(res, 401, "unauthorized");
   }
   if (req.method !== "POST") return reject(res, 405, "method not allowed");
   try {
     const body = await readBody(req);
-    const server = buildServer();
+    const call = body as { method?: unknown; params?: { name?: unknown } } | undefined;
+    if (call?.method === "tools/call") audit({ event: "mcp_tool_call", principal: principal.id, label: principal.label, tool: call.params?.name });
+    const server = buildServer(principal.tools);
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     res.on("close", () => {
       transport.close();
@@ -529,7 +604,36 @@ const http = createServer(async (req, res) => {
   }
 });
 
+// Unix-socket-only token endpoint. POST /token {"tools":[...],"ttlSeconds"?:n,"label"?:s}
+//   -> {"token","tokenId","expiresAt","tools"}. DELETE /token/<tokenId> revokes early.
+const mint = createServer(async (req, res) => {
+  const url = new URL(req.url ?? "", "http://localhost");
+  try {
+    if (req.method === "POST" && url.pathname === "/token") {
+      const r = parseMintRequest((await readBody(req)) ?? {}, {
+        ceiling: AGENT_CEILING,
+        defaultTtlSeconds: AGENT_TOKEN_TTL_SECONDS,
+        maxTtlSeconds: Math.floor((SHUTDOWN_AT - Date.now()) / 1000),
+      });
+      const { token, principal } = tokens.add({ label: r.label, tools: r.tools, expiresAt: Date.now() + r.ttlSeconds * 1000 });
+      const expiresAt = new Date(principal.expiresAt).toISOString();
+      audit({ event: "token_minted", tokenId: principal.id, label: principal.label, tools: [...r.tools], expiresAt });
+      return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ token, tokenId: principal.id, expiresAt, tools: [...r.tools] }));
+    }
+    const del = /^\/token\/([0-9a-f]{12})$/.exec(url.pathname);
+    if (req.method === "DELETE" && del) {
+      tokens.remove(del[1]);
+      audit({ event: "token_revoked", tokenId: del[1] });
+      return res.writeHead(204).end();
+    }
+    reject(res, 404, "not found");
+  } catch (e) {
+    reject(res, 400, (e as Error).message);
+  }
+});
+
 function shutdown(reason: string) {
+  rmSync(MINT_SOCKET, { force: true });
   console.log(`[${new Date().toISOString()}] shutting down: ${reason}`);
   audit({ event: "shutdown", reason });
   void closePools().finally(() => {
@@ -544,7 +648,15 @@ http.listen(PORT, "127.0.0.1", () => {
   printKey();
   console.log(`Audit log: ${AUDIT_LOG_FILE}`);
   console.log(`claude mcp add --transport http scalekit-ops http://127.0.0.1:${PORT}/mcp --header "Authorization: Bearer <key>"`);
-  console.log(`Auto-shutdown at ${new Date(Date.now() + MAX_RUNTIME_MINUTES * 60_000).toISOString()} (MAX_RUNTIME_MINUTES=${MAX_RUNTIME_MINUTES})`);
+  console.log(`Auto-shutdown at ${new Date(SHUTDOWN_AT).toISOString()} (MAX_RUNTIME_MINUTES=${MAX_RUNTIME_MINUTES})`);
+});
+mkdirSync(join(MINT_SOCKET, ".."), { recursive: true, mode: 0o700 });
+chmodSync(join(MINT_SOCKET, ".."), 0o700); // socket is briefly umask-perm before chmod below; the dir guards it
+rmSync(MINT_SOCKET, { force: true }); // stale socket from a crashed run
+mint.on("error", (e) => console.error(`Agent token socket unavailable (${(e as Error).message}); agent tokens disabled, operator key still works`));
+mint.listen(MINT_SOCKET, () => {
+  chmodSync(MINT_SOCKET, 0o600);
+  console.log(`Agent token socket: ${MINT_SOCKET} (allowed tools: ${[...AGENT_CEILING].sort().join(", ") || "none"})`);
 });
 setInterval(rotateKey, KEY_TTL_MINUTES * 60_000);
 setTimeout(() => shutdown(`max runtime of ${MAX_RUNTIME_MINUTES} minutes reached`), MAX_RUNTIME_MINUTES * 60_000);

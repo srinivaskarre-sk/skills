@@ -10,6 +10,13 @@ export const MAX_CONDITIONS = 20;
 export const MAX_DEPTH = 4;
 export const MAX_IN_VALUES = 100;
 
+// Very large per-request activity tables. Queryable, but with a much smaller page and shallow
+// offset so one call cannot scan or return a huge slice. Applied here, not in tables.json, so
+// regenerating or overriding the schema file cannot lift it.
+export const LARGE_TABLES: readonly string[] = ["events", "auth_logs", "tool_call_logs"];
+export const LARGE_TABLE_MAX_LIMIT = 50;
+export const LARGE_TABLE_MAX_OFFSET = 1_000;
+
 export interface TableConfig {
   columns: string[];
   /** If set, every query is forced to `scopeColumn = <environmentId>` (the tenant boundary). */
@@ -129,10 +136,13 @@ export function buildSelect(schema: Schema, req: QueryRequest): BuiltQuery {
     return `${col(o.column)} ${dir.toUpperCase()}`;
   });
 
-  const limit = req.limit ?? DEFAULT_LIMIT;
-  if (!Number.isInteger(limit) || limit < 1 || limit > MAX_LIMIT) throw new Error(`limit must be an integer 1-${MAX_LIMIT}`);
+  const large = LARGE_TABLES.includes(req.table);
+  const maxLimit = large ? LARGE_TABLE_MAX_LIMIT : MAX_LIMIT;
+  const maxOffset = large ? LARGE_TABLE_MAX_OFFSET : MAX_OFFSET;
+  const limit = req.limit ?? Math.min(DEFAULT_LIMIT, maxLimit);
+  if (!Number.isInteger(limit) || limit < 1 || limit > maxLimit) throw new Error(`limit must be an integer 1-${maxLimit} for ${req.table}`);
   const offset = req.offset ?? 0;
-  if (!Number.isInteger(offset) || offset < 0 || offset > MAX_OFFSET) throw new Error(`offset must be an integer 0-${MAX_OFFSET}`);
+  if (!Number.isInteger(offset) || offset < 0 || offset > maxOffset) throw new Error(`offset must be an integer 0-${maxOffset} for ${req.table}`);
 
   // limit/offset are validated integers, so inlining them is safe. Fetch limit+1 to detect truncation.
   let text = `SELECT ${select} FROM ${quote(req.table)}`;

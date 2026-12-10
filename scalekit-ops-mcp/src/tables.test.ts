@@ -20,11 +20,6 @@ test("every table with an environment_id column is forced to that scope", () => 
   }
 });
 
-test("secret, token and free-form columns are never exposed", () => {
-  const forbidden = ["wrapped_dek", "backup_codes", "phone_number", "key_id", "key_hash", "key_ciphertext", "settings", "metadata", "custom_attributes", "raw_attributes", "verification_details", "txt_record_secret", "context", "flags"];
-  for (const [t, c] of Object.entries(schema)) for (const col of c.columns) assert.ok(!forbidden.includes(col), `${t}.${col}`);
-});
-
 test("no column that the tables do not have (they carry updated_at only)", () => {
   for (const t of ["organizations", "users", "user_profiles", "memberships", "invites", "links", "environment_settings", "connections", "environments"]) {
     const c = schema[t]!;

@@ -7,13 +7,15 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
 import { audit, AUDIT_LOG_FILE } from "./audit.js";
-import { CLUSTER_NAMES, closePools, configuredClusters, execute } from "./db.js";
+import { CLUSTER_NAMES, closePools, configuredClusters, execute, executeRaw } from "./db.js";
 import { DEFAULT_LIMIT as LOG_DEFAULT_LIMIT, MAX_LIMIT as LOG_MAX_LIMIT, SEVERITIES, readLogs } from "./gcloud.js";
 import { DEFAULT_RESULTS as MAIL_DEFAULT_RESULTS, FORMATS as MAIL_FORMATS, MAX_RESULTS as MAIL_MAX_RESULTS, configuredMailProviders, fetchMail, getMail, getMailThread, listMailLabels } from "./mail.js";
 import { DEFAULT_TAIL as KUBE_DEFAULT_TAIL, MAX_TAIL as KUBE_MAX_TAIL, RESOURCES, buildGetArgs, buildLogsArgs, buildTopArgs, runKubectl } from "./kube.js";
 import { describeSeries, listAlertPolicies, listAlerts, listMetricNames, MAX_ALERTS, MAX_POINTS_PER_SERIES, MAX_SERIES, queryPromql } from "./metrics.js";
+import { MAX_ARGS as GCLOUD_MAX_ARGS, buildGcloudArgs, gcloudMode, runGcloud, type GcloudRequest } from "./gcloudcmd.js";
 import { DEFAULT_TRACES, MAX_SPANS, MAX_TRACES, TRACE_VIEWS, getTrace, listTraces } from "./traces.js";
-import { buildSelect, DEFAULT_LIMIT, MAX_LIMIT, OPS, validateSchema, type Schema } from "./query.js";
+import { BLOCKED_TABLES as RAW_BLOCKED_TABLES, RAW_DEFAULT_LIMIT, RAW_MAX_LIMIT, checkRawSql, wrapWithLimit } from "./rawsql.js";
+import { buildSelect, DEFAULT_LIMIT, LARGE_TABLE_MAX_LIMIT, LARGE_TABLE_MAX_OFFSET, LARGE_TABLES, MAX_LIMIT, OPS, validateSchema, type Schema } from "./query.js";
 import { DEFAULT_LIMIT as WH_DEFAULT_LIMIT, MAX_LIMIT as WH_MAX_LIMIT, openWebhookStore } from "./webhooks.js";
 import { TokenStore, parseMintRequest, type Principal } from "./tokens.js";
 
@@ -39,6 +41,7 @@ const AGENT_TOKEN_TTL_SECONDS = Number(process.env.AGENT_TOKEN_TTL_SECONDS ?? 60
 const schema: Schema = JSON.parse(readFileSync(resolve(process.env.TABLES_FILE ?? "tables.json"), "utf8")).tables;
 validateSchema(schema);
 const clusters = configuredClusters();
+const GCLOUD_MODE = gcloudMode();
 
 // Webhook ingestion: external servers POST to /webhooks/<source> with a static token
 // (separate from the rotating MCP key, which senders could never keep up with).
@@ -266,6 +269,28 @@ function buildServer(allowed: ReadonlySet<string> | null = null, seen?: Set<stri
     metricsTool("kube_logs", async (a: Parameters<typeof buildLogsArgs>[0]) => runKubectl(buildLogsArgs(a))),
   );
 
+  // Generic gcloud: runs exactly the given argv (execFile, no shell). Scope set by GCLOUD_COMMANDS (readonly | all).
+  server.registerTool(
+    "gcloud",
+    {
+      title: "Run a gcloud command",
+      description:
+        `Run one \`gcloud\` command with the operator's credentials and return its output (JSON unless --format is given). ` +
+        `Pass the arguments as an array, without shell quoting, e.g. ["run","services","describe","authentication","--region=us-central1"]. ` +
+        (GCLOUD_MODE === "all"
+          ? "Server mode: all - any gcloud command, including ones that change resources; double-check before mutating. "
+          : "Server mode: readonly - only list/describe/get/read-style commands. ") +
+        "Always blocked: auth, config config-helper, secrets versions access, service-account key creation/signing, sql generate-login-token, kms decrypt, " +
+        "and the --account/--impersonate-service-account/--access-token-file/--flags-file/--log-http flags. 60s timeout, 200KB output.",
+      inputSchema: {
+        args: z.array(z.string()).min(1).max(GCLOUD_MAX_ARGS).describe("gcloud arguments, one element per token"),
+        project: z.string().optional().describe("GCP project id (added as --project)"),
+      },
+      annotations: GCLOUD_MODE === "all" ? { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true } : readOnly,
+    },
+    metricsTool("gcloud", async (a: GcloudRequest) => runGcloud(buildGcloudArgs(a, GCLOUD_MODE))),
+  );
+
   server.registerTool(
     "list_metrics",
     {
@@ -480,7 +505,8 @@ function buildServer(allowed: ReadonlySet<string> | null = null, seen?: Set<stri
       title: "Query a table (SELECT only)",
       description:
         "Read-only structured query. The server builds a parameterized SELECT; no raw SQL is accepted. " +
-        "Filters: {column, op, value} or {and:[...]} / {or:[...]}. Ops: " + OPS.join(", ") + ". Use list_tables first.",
+        "Filters: {column, op, value} or {and:[...]} / {or:[...]}. Ops: " + OPS.join(", ") + ". Use list_tables first. " +
+        `Large tables (${LARGE_TABLES.join(", ")}) are capped at ${LARGE_TABLE_MAX_LIMIT} rows and offset ${LARGE_TABLE_MAX_OFFSET}: always filter them (e.g. by time or id) instead of paging.`,
       inputSchema: {
         cluster: z.enum(CLUSTER_NAMES).describe("Which database cluster: staging, prod-us or prod-eu"),
         table: z.string().describe("Allowlisted table name"),
@@ -488,7 +514,7 @@ function buildServer(allowed: ReadonlySet<string> | null = null, seen?: Set<stri
         environmentId: z.union([z.string(), z.number()]).optional().describe("Required for tenant-scoped tables"),
         where: filter.optional(),
         orderBy: z.array(z.object({ column: z.string(), direction: z.enum(["asc", "desc"]).optional() })).optional(),
-        limit: z.number().int().min(1).max(MAX_LIMIT).optional().describe(`Default ${DEFAULT_LIMIT}, max ${MAX_LIMIT}`),
+        limit: z.number().int().min(1).max(MAX_LIMIT).optional().describe(`Default ${DEFAULT_LIMIT}, max ${MAX_LIMIT} (${LARGE_TABLE_MAX_LIMIT} for large tables)`),
         offset: z.number().int().min(0).optional(),
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -504,6 +530,40 @@ function buildServer(allowed: ReadonlySet<string> | null = null, seen?: Set<stri
         return { content: [{ type: "text", text: JSON.stringify({ count: res.rows.length, truncated: res.truncated, rows: res.rows }) }] };
       } catch (e) {
         audit({ event: "tool_call", tool: "query_table", params: args, cluster: args.cluster, outcome: "error", error: (e as Error).message, durationMs: Date.now() - started });
+        return { isError: true, content: [{ type: "text", text: (e as Error).message }] };
+      }
+    },
+  );
+
+  server.registerTool(
+    "raw_sql",
+    {
+      title: "Run a read-only SQL statement",
+      description:
+        "One SQL statement you write, starting with SELECT, WITH, VALUES, TABLE, SHOW or EXPLAIN. Runs in a READ ONLY transaction " +
+        "that is always rolled back, with the server's statement timeout; the server wraps it so the database returns at most `limit` rows. " +
+        `Never runs if the statement names ${RAW_BLOCKED_TABLES.join(", ")} anywhere (table, column or alias) - use query_table for those. ` +
+        "Also rejected: more than one statement, [<id> AS t] table references, crdb_internal functions, set_config/setval/nextval/pg_sleep, " +
+        "AS OF SYSTEM TIME (only valid at top level, which the wrapper isn't). NOT scoped by tenant: filter by environment_id yourself. " +
+        "Prefer query_table when it can express the query.",
+      inputSchema: {
+        cluster: z.enum(CLUSTER_NAMES).describe("Which database cluster: staging, prod-us or prod-eu"),
+        sql: z.string().min(1).describe("One read-only statement; a trailing semicolon is fine"),
+        limit: z.number().int().min(1).max(RAW_MAX_LIMIT).optional().describe(`Max rows returned (default ${RAW_DEFAULT_LIMIT}, max ${RAW_MAX_LIMIT})`),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async (args) => {
+      const started = Date.now();
+      const limit = args.limit ?? RAW_DEFAULT_LIMIT;
+      try {
+        if (!clusters.includes(args.cluster)) throw new Error(`cluster ${args.cluster} is not configured (configured: ${clusters.join(", ")})`);
+        const text = wrapWithLimit(checkRawSql(args.sql), limit);
+        const res = await executeRaw(args.cluster, text, limit);
+        audit({ event: "tool_call", tool: "raw_sql", cluster: args.cluster, params: args, sql: text, outcome: "ok", count: res.rows.length, truncated: res.truncated, durationMs: Date.now() - started });
+        return { content: [{ type: "text", text: JSON.stringify({ count: res.rows.length, truncated: res.truncated, columns: res.columns, rows: res.rows }) }] };
+      } catch (e) {
+        audit({ event: "tool_call", tool: "raw_sql", cluster: args.cluster, params: args, outcome: "error", error: (e as Error).message, durationMs: Date.now() - started });
         return { isError: true, content: [{ type: "text", text: (e as Error).message }] };
       }
     },
@@ -643,7 +703,8 @@ function shutdown(reason: string) {
 }
 
 http.listen(PORT, "127.0.0.1", () => {
-  console.log(`scalekit-ops-mcp listening on http://127.0.0.1:${PORT}/mcp (read-only; logs + kubectl get/top/logs + SQL SELECT over ${Object.keys(schema).length} tables, clusters: ${clusters.join(", ") || "none configured - SQL tools disabled"})`);
+  console.log(`scalekit-ops-mcp listening on http://127.0.0.1:${PORT}/mcp (read-only; logs + kubectl get/top/logs + SQL SELECT over ${Object.keys(schema).length} tables + raw_sql, clusters: ${clusters.join(", ") || "none configured - SQL tools disabled"})`);
+  console.log(`gcloud tool scope: ${GCLOUD_MODE}${GCLOUD_MODE === "all" ? " (mutating commands allowed)" : ""}`);
   console.log(webhooksEnabled ? `Webhook ingestion: POST /webhooks/<source> (token from WEBHOOK_TOKEN)` : `Webhook ingestion disabled (set WEBHOOK_TOKEN, >= 16 chars); stored webhooks still readable via read_webhooks`);
   printKey();
   console.log(`Audit log: ${AUDIT_LOG_FILE}`);

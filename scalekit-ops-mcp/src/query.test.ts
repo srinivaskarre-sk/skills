@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildSelect, validateSchema, type Schema } from "./query.js";
+import { LARGE_TABLE_MAX_LIMIT, LARGE_TABLE_MAX_OFFSET, LARGE_TABLES, buildSelect, validateSchema, type Schema } from "./query.js";
 
 const schema: Schema = {
   environments: { columns: ["id", "env_type", "domain"] },
@@ -71,4 +71,17 @@ test("schema validation rejects bad config", () => {
   assert.throws(() => validateSchema({ 'x"y': { columns: ["a"] } }));
   assert.throws(() => validateSchema({ t: { columns: ["a b"] } }));
   assert.throws(() => validateSchema({ t: { columns: ["a"], scopeColumn: "b" } }));
+});
+
+test("large activity tables get a smaller default and max limit and a shallow offset", () => {
+  for (const t of LARGE_TABLES) {
+    const s: Schema = { [t]: { columns: ["id", "environment_id"], scopeColumn: "environment_id" } };
+    const base = { table: t, columns: ["id"], environmentId: "env_1" };
+    assert.match(buildSelect(s, base).text, new RegExp(`LIMIT ${LARGE_TABLE_MAX_LIMIT + 1}$`));
+    assert.match(buildSelect(s, { ...base, limit: LARGE_TABLE_MAX_LIMIT }).text, new RegExp(`LIMIT ${LARGE_TABLE_MAX_LIMIT + 1}$`));
+    assert.throws(() => buildSelect(s, { ...base, limit: LARGE_TABLE_MAX_LIMIT + 1 }), /limit must be an integer 1-50/);
+    assert.throws(() => buildSelect(s, { ...base, offset: LARGE_TABLE_MAX_OFFSET + 1 }), /offset must be an integer 0-1000/);
+  }
+  // Other tables keep the normal caps.
+  assert.match(buildSelect(schema, { table: "environments", columns: ["id"], limit: 500 }).text, /LIMIT 501$/);
 });

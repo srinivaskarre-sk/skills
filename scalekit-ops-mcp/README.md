@@ -9,6 +9,7 @@ One read-only MCP server with the tools below:
 | `kube_get` | `kubectl get` of `rollouts` (image tag running, replicas, Healthy/Paused), `pods` (restarts, last terminated reason), `hpa`, `events` (Warning-only or per object) |
 | `kube_top_pods` | `kubectl top pods` — live CPU/memory per pod |
 | `kube_logs` | `kubectl logs` of one container, <= 200 lines from the last 1h |
+| `gcloud` | Any single `gcloud` command (argv array, no shell). `GCLOUD_COMMANDS=readonly` (default) allows list/describe/get/read only; `all` allows everything except credential/secret-printing commands |
 | `list_traces` | Cloud Trace search — filter by root span, span name, method, url, min latency, HTTP status, labels or raw filter → trace ids with root span + latency |
 | `get_trace` | all spans of one trace id (parent/child, duration, labels); pair with `read_gcp_logs` on `trace="projects/<p>/traces/<id>"` |
 | `list_metrics` | metric names matching a regex |
@@ -19,8 +20,9 @@ One read-only MCP server with the tools below:
 | `get_email` | one message with headers, decoded readable body (HTML stripped to text if needed) and attachment names |
 | `get_email_thread` | a whole conversation, each message with headers and body |
 | `list_mail_labels` | mailbox labels (IDs for `fetch_emails` `labelIds`) |
-| `list_tables` | configured DB clusters + allowlisted tables/columns |
+| `list_tables` | configured DB clusters + queryable tables/columns (all of them unless generated with `--redact`) |
 | `query_table` | structured, parameterized `SELECT` on `staging`, `prod-us` or `prod-eu` |
+| `raw_sql` | one read-only SQL statement you write (`SELECT`/`WITH`/`VALUES`/`TABLE`/`SHOW`/`EXPLAIN`); never runs against `events`, `auth_logs`, `tool_call_logs` |
 | `read_webhooks` | webhook deliveries received on `/webhooks/<source>`, with filters |
 | `list_webhook_sources` | sources seen so far with per-event counts |
 
@@ -74,6 +76,11 @@ claude -p "..." --strict-mcp-config --mcp-config "$(jq -nc --arg t "$TOKEN" \
 - Uses your kubeconfig, which usually has write access: the code-level verb restriction is the guard, not RBAC. 100KB output, 30s timeout; logs capped at 200 lines / 1h.
 - Needs `kubectl` on the host that runs this server; clusters must be reachable from it.
 
+## Generic gcloud tool
+- Runs `gcloud <args>` via execFile with no shell, so exactly one gcloud command runs; `--format=json` and `--quiet` are added unless given. 60s timeout, 200KB output.
+- Scope from `GCLOUD_COMMANDS`: `readonly` (default) needs a read verb (`list`, `describe`, `get`, `read`, `get-iam-policy`, ...) in the command path; `all` allows mutations with your gcloud credentials.
+- Always blocked: `auth`, `config config-helper`, `secrets versions access`, `iam service-accounts keys create|sign-blob|sign-jwt`, `sql generate-login-token`, `kms decrypt`, `interactive`, `cloud-shell`, and the flags `--account`, `--impersonate-service-account`, `--access-token-file`, `--credential-file-override`, `--configuration`, `--flags-file`, `--log-http`.
+
 ## Metrics tools
 - Only `GET`s to `monitoring.googleapis.com` (Prometheus `query`, `query_range`, `series`, `label/__name__/values`; v3 `alertPolicies`). No write endpoint is reachable.
 - Auth is a `gcloud auth print-access-token` of your login, cached 5 min, sent only in the `Authorization` header; never logged or returned.
@@ -83,13 +90,14 @@ claude -p "..." --strict-mcp-config --mcp-config "$(jq -nc --arg t "$TOKEN" \
 Example — the "CockroachDB SQL connections > 100" alert: `list_alert_policies {nameRegex: "crdb_cloud_sql_conns"}` gives the expression, `query_metrics` runs it over the alert window, and `query_metrics` on `sum(go_sql_connections_open{cluster="sk-cluster-e3f9"})` shows how much of it is the app's own pool.
 
 ## SQL tools
-Clients send table, columns, filters, order and limit; the server builds the SQL. Raw SQL is never accepted.
-1. `tables.json` allowlist: only listed tables/columns, generated from the schema with `node scripts/gen-tables.mjs [cluster]` (metadata only; run `npm run build` first). Every table is listed; columns that look like secrets, keys, tokens, hashes or free-form blobs are dropped by name pattern, and tables without `environment_id` are queryable unscoped. Identifiers are looked up (own-property) and quoted, never taken from client text.
+`query_table`: clients send table, columns, filters, order and limit; the server builds the SQL. `raw_sql` (below) is the only tool that takes SQL text.
+1. `tables.json` allowlist: only listed tables/columns, generated from the schema with `node scripts/gen-tables.mjs [cluster]` (metadata only; run `npm run build` first). Every table and every column is listed (pass `--redact` to drop columns that look like secrets, keys, tokens, hashes or free-form blobs); tables without `environment_id` are queryable unscoped. `events`, `auth_logs` and `tool_call_logs` are very large, so `query_table` caps them at 50 rows per call (default 50) and offset 1000; the cap is in code, so regenerating `tables.json` does not lift it. Identifiers are looked up (own-property) and quoted, never taken from client text.
 2. Filters are `{column, op, value}` (fixed op enum) with `and`/`or`; every value is a bind parameter.
 3. Tables with `scopeColumn` force `environmentId` as a bound `AND` that `or` filters can't escape.
 4. Limit max 500 (fetches limit+1 to flag truncation), offset max 100k, depth 4, 20 conditions, 100 `in` values.
 5. Each query runs in `BEGIN READ ONLY` + `SET LOCAL statement_timeout`, always rolled back. Use read-only DB roles.
-6. Clusters: `STAGING_*`, `PROD_US_*`, `PROD_EU_*` env vars (see `.env.example`; mirrors `scalekit/clis/env-keys-migration`). Connection failures are returned to the client as `[cluster] database error <code>: ...` with the password redacted.
+6. `raw_sql` checks the statement before it runs (`src/rawsql.ts`): exactly one statement starting with `SELECT`, `WITH`, `VALUES`, `TABLE`, `SHOW` or `EXPLAIN`; rejected if `events`, `auth_logs` or `tool_call_logs` appears anywhere outside a literal or comment (as a table, column or alias, quoted or not); no `[<id> AS t]` numeric table references, no `crdb_internal.*()` functions (`crdb_internal` tables are allowed), no `set_config`/`setval`/`nextval`/`pg_sleep`, no `EXPLAIN (DEBUG)`. Unterminated literals, `U&` escapes and backslashes in `b''`/`x''` are rejected instead of guessed. The statement is wrapped as `SELECT * FROM (<sql>) LIMIT n+1` (`[<sql>]` for SHOW/EXPLAIN) so the database stops at the limit (default 100, max 500), output capped at 200KB, then run in the same read-only transaction as `query_table`. It is not tenant-scoped: filter by `environment_id` yourself. `AS OF SYSTEM TIME` isn't supported because the wrapper makes the statement non-top-level.
+7. Clusters: `STAGING_*`, `PROD_US_*`, `PROD_EU_*` env vars (see `.env.example`; mirrors `scalekit/clis/env-keys-migration`). Connection failures are returned to the client as `[cluster] database error <code>: ...` with the password redacted.
 
 ## Webhooks
 The MCP client (Claude) only has outbound connectivity, so external servers can't push to it directly. Instead they POST to this server (expose it with `ngrok http 8765`), deliveries land in SQLite, and Claude pulls them through `read_webhooks`.

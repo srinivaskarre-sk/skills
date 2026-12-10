@@ -86,16 +86,14 @@ export interface Result {
   truncated: boolean;
 }
 
-/** Runs one built query on the chosen cluster inside a READ ONLY transaction, always rolled back. */
-export async function execute(cluster: Cluster, q: BuiltQuery): Promise<Result> {
+/** Runs fn on one pooled client inside a READ ONLY transaction with a statement timeout, always rolled back. */
+async function inReadOnlyTx<T>(cluster: Cluster, fn: (client: pg.PoolClient) => Promise<T>): Promise<T> {
   let client: pg.PoolClient | undefined;
   try {
     client = await poolFor(cluster).connect();
     await client.query("BEGIN READ ONLY");
     await client.query(`SET LOCAL statement_timeout = ${Math.trunc(STATEMENT_TIMEOUT_MS)}`);
-    const res = await client.query(q.text, q.values);
-    const truncated = res.rows.length > q.limit;
-    return { rows: truncated ? res.rows.slice(0, q.limit) : res.rows, truncated };
+    return await fn(client);
   } catch (e) {
     throw describe(cluster, e);
   } finally {
@@ -109,4 +107,48 @@ export async function execute(cluster: Cluster, q: BuiltQuery): Promise<Result> 
       }
     }
   }
+}
+
+/** Runs one built query on the chosen cluster inside a READ ONLY transaction, always rolled back. */
+export async function execute(cluster: Cluster, q: BuiltQuery): Promise<Result> {
+  return inReadOnlyTx(cluster, async (client) => {
+    const res = await client.query(q.text, q.values);
+    const truncated = res.rows.length > q.limit;
+    return { rows: truncated ? res.rows.slice(0, q.limit) : res.rows, truncated };
+  });
+}
+
+export const RAW_MAX_BYTES = 200_000;
+
+export interface RawResult {
+  columns: string[];
+  rows: unknown[][];
+  /** "rows" = more than limit rows; "bytes" = output cut at RAW_MAX_BYTES. */
+  truncated: false | "rows" | "bytes";
+}
+
+const cell = (v: unknown): unknown => (Buffer.isBuffer(v) ? `\\x${v.toString("hex")}` : v);
+
+/**
+ * Runs an already-checked, limit-wrapped raw statement (see rawsql.ts) in the same read-only
+ * transaction. Rows come back as arrays so duplicate column names survive.
+ */
+export async function executeRaw(cluster: Cluster, text: string, limit: number): Promise<RawResult> {
+  return inReadOnlyTx(cluster, async (client) => {
+    const res = await client.query({ text, rowMode: "array" });
+    const columns = res.fields.map((f) => f.name);
+    let truncated: RawResult["truncated"] = res.rows.length > limit ? "rows" : false;
+    const rows: unknown[][] = [];
+    let bytes = JSON.stringify(columns).length;
+    for (const r of (res.rows as unknown[][]).slice(0, limit)) {
+      const row = r.map(cell);
+      bytes += JSON.stringify(row).length + 1;
+      if (bytes > RAW_MAX_BYTES) {
+        truncated = "bytes";
+        break;
+      }
+      rows.push(row);
+    }
+    return { columns, rows, truncated };
+  });
 }
